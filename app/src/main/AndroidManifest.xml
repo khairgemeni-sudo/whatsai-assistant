@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Network access for custom AI API (Gemini / OpenAI / Custom Endpoint) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Foreground service to monitor incoming WhatsApp images ONLY when user turns ON the switch -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+    <!-- Post heads-up answers directly while inside WhatsApp -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Optional Floating Bubble overlay over WhatsApp -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Media access to read newly received WhatsApp images when enabled -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <application
+        android:name=".WhatsAIApp"
+        android:allowBackup="true"
+        android:icon="@drawable/ic_assistant_logo"
+        android:label="@string/app_name"
+        android:roundIcon="@drawable/ic_assistant_logo"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.WhatsAIAssistant"
+        tools:targetApi="35">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:theme="@style/Theme.WhatsAIAssistant">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 1. Notification Listener: Instantly catches WhatsApp image notifications & inline thumbnails -->
+        <service
+            android:name=".service.WhatsAppNotificationListener"
+            android:exported="true"
+            android:label="@string/notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 2. Master Foreground Controller + MediaStore Observer (with Quick Stop button) -->
+        <service
+            android:name=".service.AssistantMonitorService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 3. Floating Bubble Overlay Service (appears directly on top of WhatsApp) -->
+        <service
+            android:name=".overlay.FloatingBubbleService"
+            android:exported="false" />
+
+        <!-- 4. Quick Settings Tile in Android Status Bar for 1-tap ON/OFF -->
+        <service
+            android:name=".service.QuickToggleTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_tile"
+            android:label="@string/qs_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Action Receiver for Copy Answer & Instant Stop from Notification -->
+        <receiver
+            android:name=".notification.NotificationActionReceiver"
+            android:exported="false" />
+
+    </application>
+
+</manifest>

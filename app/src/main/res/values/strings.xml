@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">WhatsAI Assistant</string>
+    <string name="notification_listener_label">مساعد واتساب الذكي (قراءة إشعارات الصور)</string>
+    <string name="qs_tile_label">مساعد واتساب AI</string>
+</resources>
