@@ -3,6 +3,7 @@ package com.whatsai.assistant.ui
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,10 +18,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -52,22 +56,29 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.whatsai.assistant.ai.CustomAiClient
+import com.whatsai.assistant.auth.DirectWebSubscriptionLoginDialog
+import com.whatsai.assistant.data.AgentProtocol
 import com.whatsai.assistant.data.AssistantPreferences
 import com.whatsai.assistant.data.AssistantSettings
+import com.whatsai.assistant.data.AuthMode
 import com.whatsai.assistant.data.ChatMessageItem
 import com.whatsai.assistant.data.QaVaultDatabase
+import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
 import kotlinx.coroutines.launch
 
 /**
- * Interactive Multi-Agent Chat Tab:
- * Allows chatting directly with ANY chosen AI Agent (Google Gemini, ChatGPT / OpenAI, or any custom provider)
- * and switching models on the fly while preserving chat history and tracking token usage!
+ * Interactive Multi-Agent Chat Tab (v2.2):
+ * - Auto-syncs active browser cookies so if you logged into Gemini Pro or ChatGPT Plus, chat works immediately!
+ * - Includes an inline 1-tap "تسجيل دخول الحساب" banner right inside the Chat tab if the selected agent isn't signed in yet!
+ * - Includes an inline "تحديث النماذج" button right next to the model dropdown so you can pull the newest
+ *   Gemini 4 (Neon / Helium / Hydrogen / 3.1 Pro) or ChatGPT (GPT-6.3 Astra / GPT-6.2 Sol / GPT-5.5) models anytime!
  */
 @Composable
 fun DirectAgentChatTab(
     settings: AssistantSettings,
     prefs: AssistantPreferences,
-    vaultDb: QaVaultDatabase
+    vaultDb: QaVaultDatabase,
+    onOpenAgentsTab: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -78,14 +89,53 @@ fun DirectAgentChatTab(
     val selectedAgent = settings.agents.firstOrNull { it.id == settings.activeChatAgentId }
         ?: settings.agents.first()
 
+    val isGeminiAgent = selectedAgent.id == "builtin_gemini" || selectedAgent.protocol == AgentProtocol.GEMINI
+
+    // Automatically recognize existing cookies so chat never blocks if user already signed in
+    LaunchedEffect(selectedAgent.id) {
+        if (selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION && !selectedAgent.webSessionConnected) {
+            if (DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)) {
+                prefs.upsertAgent(selectedAgent.copy(webSessionConnected = true))
+            }
+        }
+    }
+
     val agentMessages = remember(allChats, selectedAgent.id) {
         allChats.filter { it.agentId == selectedAgent.id }
     }
 
     var inputMessage by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
+    var isRefreshingModels by remember { mutableStateOf(false) }
     var showModelSelector by remember { mutableStateOf(false) }
+    var showInlineLoginSheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    if (showInlineLoginSheet) {
+        DirectWebSubscriptionLoginDialog(
+            isGemini = isGeminiAgent,
+            onConnected = { tier, models, activeModel ->
+                showInlineLoginSheet = false
+                scope.launch {
+                    prefs.upsertAgent(
+                        selectedAgent.copy(
+                            authMode = AuthMode.WEB_SUBSCRIPTION,
+                            webSessionConnected = true,
+                            subscriptionTier = tier,
+                            availableModels = models,
+                            selectedModel = activeModel.ifBlank { models.firstOrNull().orEmpty() }
+                        )
+                    )
+                    Toast.makeText(
+                        context,
+                        "✅ تم تفعيل الدردشة وجلب (${models.size}) نموذج حديث!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            },
+            onDismiss = { showInlineLoginSheet = false }
+        )
+    }
 
     LaunchedEffect(agentMessages.size) {
         if (agentMessages.isNotEmpty()) {
@@ -99,7 +149,7 @@ fun DirectAgentChatTab(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Agent & Model Picker Header
+        // Agent & Live Model Picker Header
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(16.dp),
@@ -115,7 +165,7 @@ fun DirectAgentChatTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "💬 دردشة مباشرة مع الوكيل الذي تختاره",
+                        text = "💬 دردشة مباشرة عبر اشتراكك أو وكلائك",
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.primary
@@ -134,10 +184,12 @@ fun DirectAgentChatTab(
                     }
                 }
 
-                // Switch between Gemini, ChatGPT, or any Custom Provider
+                // Horizontally scrollable Agent chips so all agents fit cleanly
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                 ) {
                     settings.agents.forEach { agent ->
                         FilterChip(
@@ -155,30 +207,122 @@ fun DirectAgentChatTab(
                     }
                 }
 
-                // Choose specific Model for this chat agent
-                Box {
-                    OutlinedButton(
-                        onClick = { showModelSelector = true },
+                // Inline Login prompt right inside Chat tab if selected agent isn't signed in yet!
+                if (!selectedAgent.isReady()) {
+                    Button(
+                        onClick = {
+                            if (selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                                showInlineLoginSheet = true
+                            } else {
+                                onOpenAgentsTab()
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "نموذج الدردشة الحالي: ${selectedAgent.selectedModel} (اضغط للتغيير)",
-                            fontSize = 12.sp
+                            text = "تسجيل دخول (${selectedAgent.name}) لتفعيل الدردشة وجلب النماذج",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
-                    DropdownMenu(
-                        expanded = showModelSelector,
-                        onDismissRequest = { showModelSelector = false }
-                    ) {
-                        selectedAgent.availableModels.forEach { model ->
-                            DropdownMenuItem(
-                                text = { Text(model, fontSize = 13.sp) },
-                                onClick = {
-                                    showModelSelector = false
-                                    scope.launch {
-                                        prefs.upsertAgent(selectedAgent.copy(selectedModel = model))
+                }
+
+                // Choose specific Model + Live Refresh button right next to it
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        OutlinedButton(
+                            onClick = { showModelSelector = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "النموذج: ${selectedAgent.selectedModel}",
+                                maxLines = 1,
+                                fontSize = 12.sp
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showModelSelector,
+                            onDismissRequest = { showModelSelector = false }
+                        ) {
+                            selectedAgent.availableModels.forEach { model ->
+                                DropdownMenuItem(
+                                    text = { Text(model, fontSize = 13.sp) },
+                                    onClick = {
+                                        showModelSelector = false
+                                        scope.launch {
+                                            prefs.upsertAgent(selectedAgent.copy(selectedModel = model))
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            if (isRefreshingModels) return@IconButton
+                            isRefreshingModels = true
+                            scope.launch {
+                                if (selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                                    val res = DirectSubscriptionWebEngine.discoverLiveModelsFromWebSession(
+                                        context = context,
+                                        isGemini = isGeminiAgent
+                                    )
+                                    res.fold(
+                                        onSuccess = { info ->
+                                            prefs.upsertAgent(
+                                                selectedAgent.copy(
+                                                    webSessionConnected = true,
+                                                    availableModels = info.models,
+                                                    selectedModel = info.activeModel,
+                                                    subscriptionTier = info.detectedTier
+                                                )
+                                            )
+                                            Toast.makeText(
+                                                context,
+                                                "تم تحديث (${info.models.size}) نموذج حديث!",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        onFailure = {
+                                            showInlineLoginSheet = true
+                                        }
+                                    )
+                                } else {
+                                    val res = aiClient.discoverModelsAndTier(
+                                        rawBaseUrl = selectedAgent.baseUrl,
+                                        apiKeyOrToken = selectedAgent.apiKeyOrToken,
+                                        protocolHint = selectedAgent.protocol,
+                                        authMode = selectedAgent.authMode
+                                    )
+                                    res.onSuccess { info ->
+                                        prefs.upsertAgent(
+                                            selectedAgent.copy(
+                                                availableModels = info.models,
+                                                selectedModel = info.recommendedModel,
+                                                subscriptionTier = info.detectedTier
+                                            )
+                                        )
+                                        Toast.makeText(context, "تم تحديث ${info.models.size} نموذج!", Toast.LENGTH_SHORT).show()
                                     }
                                 }
+                                isRefreshingModels = false
+                            }
+                        }
+                    ) {
+                        if (isRefreshingModels) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = "جلب أحدث النماذج",
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
@@ -203,7 +347,11 @@ fun DirectAgentChatTab(
                             .padding(24.dp)
                     ) {
                         Text(
-                            text = "ابدأ الدردشة الآن مع (${selectedAgent.name} • ${selectedAgent.selectedModel})! اضغط مطولاً أو انقر على أي رد لنسخه.",
+                            text = if (selectedAgent.isReady()) {
+                                "ابدأ الدردشة الآن مع (${selectedAgent.name} • ${selectedAgent.selectedModel})! انقر على أي رد لنسخه."
+                            } else {
+                                "اضغط زر (تسجيل دخول ${selectedAgent.name}) بالأعلى لتفعيل الدردشة المباشرة وجلب جميع نماذج اشتراكك الحديثة."
+                            },
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -220,6 +368,23 @@ fun DirectAgentChatTab(
                     }
                 )
             }
+
+            if (isSending) {
+                item {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "جاري استلام الرد من ${selectedAgent.selectedModel}...",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
         }
 
         // Chat Input Bar
@@ -231,7 +396,7 @@ fun DirectAgentChatTab(
             OutlinedTextField(
                 value = inputMessage,
                 onValueChange = { inputMessage = it },
-                placeholder = { Text("اكتب سؤالك لـ ${selectedAgent.name}...") },
+                placeholder = { Text("اكتب رسالتك إلى ${selectedAgent.selectedModel}...") },
                 maxLines = 4,
                 modifier = Modifier.weight(1f)
             )
@@ -241,13 +406,32 @@ fun DirectAgentChatTab(
                     val promptText = inputMessage.trim()
                     if (promptText.isEmpty() || isSending) return@Button
 
+                    if (!selectedAgent.isReady() && selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                        // Check if cookies already exist before prompting login
+                        if (!DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)) {
+                            showInlineLoginSheet = true
+                            return@Button
+                        }
+                    }
+
                     inputMessage = ""
                     isSending = true
                     scope.launch {
+                        val readyAgent = if (!selectedAgent.webSessionConnected &&
+                            selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION &&
+                            DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)
+                        ) {
+                            val activated = selectedAgent.copy(webSessionConnected = true)
+                            prefs.upsertAgent(activated)
+                            activated
+                        } else {
+                            selectedAgent
+                        }
+
                         val userItem = ChatMessageItem(
-                            agentId = selectedAgent.id,
-                            agentName = selectedAgent.name,
-                            modelName = selectedAgent.selectedModel,
+                            agentId = readyAgent.id,
+                            agentName = readyAgent.name,
+                            modelName = readyAgent.selectedModel,
                             isUser = true,
                             content = promptText
                         )
@@ -255,7 +439,7 @@ fun DirectAgentChatTab(
 
                         val res = aiClient.sendChatMessage(
                             context = context,
-                            agent = selectedAgent,
+                            agent = readyAgent,
                             history = agentMessages,
                             userMessage = promptText,
                             systemPrompt = settings.systemPrompt
@@ -263,12 +447,12 @@ fun DirectAgentChatTab(
 
                         res.fold(
                             onSuccess = { reply ->
-                                prefs.recordTokenUsage(selectedAgent.id, reply.tokensUsed)
+                                prefs.recordTokenUsage(readyAgent.id, reply.tokensUsed)
                                 vaultDb.insertChatMessage(
                                     ChatMessageItem(
-                                        agentId = selectedAgent.id,
-                                        agentName = selectedAgent.name,
-                                        modelName = selectedAgent.selectedModel,
+                                        agentId = readyAgent.id,
+                                        agentName = readyAgent.name,
+                                        modelName = readyAgent.selectedModel,
                                         isUser = false,
                                         content = reply.replyText,
                                         tokensUsed = reply.tokensUsed
@@ -278,9 +462,9 @@ fun DirectAgentChatTab(
                             onFailure = { err ->
                                 vaultDb.insertChatMessage(
                                     ChatMessageItem(
-                                        agentId = selectedAgent.id,
-                                        agentName = selectedAgent.name,
-                                        modelName = selectedAgent.selectedModel,
+                                        agentId = readyAgent.id,
+                                        agentName = readyAgent.name,
+                                        modelName = readyAgent.selectedModel,
                                         isUser = false,
                                         content = "⚠️ ${err.message ?: "تعذر الاتصال بالوكيل"}"
                                     )

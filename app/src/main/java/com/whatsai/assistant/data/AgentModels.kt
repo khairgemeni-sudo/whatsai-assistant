@@ -104,6 +104,37 @@ data class AiAgentProfile(
             } else {
                 AuthMode.API_KEY
             }
+            val isLegacyOutdatedList = models.isEmpty() ||
+                models == listOf("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash") ||
+                models == listOf("Gemini 2.5 Pro", "Gemini 2.5 Flash", "Gemini Deep Research") ||
+                models == listOf("gpt-4o", "gpt-4o-mini", "o3-mini") ||
+                models == listOf("GPT-4o (Plus)", "o3 / o4-mini (Plus)", "GPT-4.5 (Plus)")
+
+            val upgradedModels = when {
+                isLegacyOutdatedList && id == "builtin_gemini" -> listOf(
+                    "Gemini 4 Neon (Deeper Analysis)",
+                    "Gemini Helium (High-Speed)",
+                    "Gemini 4 Hydrogen",
+                    "Gemini 3.1 Pro",
+                    "Gemini Deep Research"
+                )
+                isLegacyOutdatedList && id == "builtin_openai" -> listOf(
+                    "GPT-6.3 Astra",
+                    "GPT-6.2 Sol",
+                    "GPT-5.5 Thinking",
+                    "GPT-5.5 Instant",
+                    "GPT-5.4 Pro"
+                )
+                else -> models
+            }
+
+            val rawSelected = obj.optString("selectedModel", "")
+            val upgradedSelected = if (isLegacyOutdatedList || rawSelected.isBlank()) {
+                upgradedModels.firstOrNull() ?: rawSelected
+            } else {
+                rawSelected
+            }
+
             return AiAgentProfile(
                 id = id,
                 name = obj.optString("name", "وكيل ذكي"),
@@ -118,8 +149,8 @@ data class AiAgentProfile(
                 baseUrl = obj.optString("baseUrl", "https://api.openai.com/v1"),
                 apiKeyOrToken = obj.optString("apiKeyOrToken", ""),
                 webSessionConnected = obj.optBoolean("webSessionConnected", false),
-                selectedModel = obj.optString("selectedModel", ""),
-                availableModels = models,
+                selectedModel = upgradedSelected,
+                availableModels = upgradedModels,
                 isActiveForImages = obj.optBoolean("isActiveForImages", true),
                 dailyTokenLimit = obj.optLong("dailyTokenLimit", 500_000L),
                 tokensUsedToday = obj.optLong("tokensUsedToday", 0L),
@@ -135,10 +166,12 @@ data class AiAgentProfile(
                 authMode = AuthMode.WEB_SUBSCRIPTION,
                 subscriptionTier = "اشتراك Gemini Pro المباشر (0$ رسوم API)",
                 baseUrl = "https://gemini.google.com/app",
-                selectedModel = "Gemini 2.5 Pro",
+                selectedModel = "Gemini 4 Neon (Deeper Analysis)",
                 availableModels = listOf(
-                    "Gemini 2.5 Pro",
-                    "Gemini 2.5 Flash",
+                    "Gemini 4 Neon (Deeper Analysis)",
+                    "Gemini Helium (High-Speed)",
+                    "Gemini 4 Hydrogen",
+                    "Gemini 3.1 Pro",
                     "Gemini Deep Research"
                 ),
                 isActiveForImages = true,
@@ -151,11 +184,13 @@ data class AiAgentProfile(
                 authMode = AuthMode.WEB_SUBSCRIPTION,
                 subscriptionTier = "اشتراك ChatGPT Plus المباشر (0$ رسوم API)",
                 baseUrl = "https://chatgpt.com/",
-                selectedModel = "GPT-4o (Plus)",
+                selectedModel = "GPT-6.3 Astra",
                 availableModels = listOf(
-                    "GPT-4o (Plus)",
-                    "o3 / o4-mini (Plus)",
-                    "GPT-4.5 (Plus)"
+                    "GPT-6.3 Astra",
+                    "GPT-6.2 Sol",
+                    "GPT-5.5 Thinking",
+                    "GPT-5.5 Instant",
+                    "GPT-5.4 Pro"
                 ),
                 isActiveForImages = false,
                 dailyTokenLimit = 1_500_000L

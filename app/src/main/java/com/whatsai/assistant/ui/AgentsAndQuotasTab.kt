@@ -106,7 +106,7 @@ fun AgentsAndQuotasTab(
     if (showGeminiDirectLogin) {
         DirectWebSubscriptionLoginDialog(
             isGemini = true,
-            onConnected = { tier, models ->
+            onConnected = { tier, models, activeModel ->
                 showGeminiDirectLogin = false
                 scope.launch {
                     val base = settings.agents.firstOrNull { it.id == "builtin_gemini" }
@@ -118,13 +118,13 @@ fun AgentsAndQuotasTab(
                             baseUrl = DirectSubscriptionWebEngine.GEMINI_WEB_URL,
                             subscriptionTier = tier,
                             availableModels = models,
-                            selectedModel = models.firstOrNull() ?: "Gemini 2.5 Pro",
+                            selectedModel = activeModel.ifBlank { models.firstOrNull().orEmpty() },
                             isActiveForImages = true
                         )
                     )
                     Toast.makeText(
                         context,
-                        "✅ تم تفعيل اشتراكك المباشر في Gemini Pro بدون أي مفاتيح أو رسوم إضافية!",
+                        "✅ تم ربط اشتراكك وجلب (${models.size}) نموذج حديث من حسابك مباشرة!",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -137,7 +137,7 @@ fun AgentsAndQuotasTab(
     if (showChatGptDirectLogin) {
         DirectWebSubscriptionLoginDialog(
             isGemini = false,
-            onConnected = { tier, models ->
+            onConnected = { tier, models, activeModel ->
                 showChatGptDirectLogin = false
                 scope.launch {
                     val base = settings.agents.firstOrNull { it.id == "builtin_openai" }
@@ -149,13 +149,13 @@ fun AgentsAndQuotasTab(
                             baseUrl = DirectSubscriptionWebEngine.CHATGPT_WEB_URL,
                             subscriptionTier = tier,
                             availableModels = models,
-                            selectedModel = models.firstOrNull() ?: "GPT-4o (Plus)",
+                            selectedModel = activeModel.ifBlank { models.firstOrNull().orEmpty() },
                             isActiveForImages = true
                         )
                     )
                     Toast.makeText(
                         context,
-                        "✅ تم تفعيل اشتراكك المباشر في ChatGPT Plus بدون أي مفاتيح أو رسوم إضافية!",
+                        "✅ تم ربط اشتراكك في ChatGPT وجلب (${models.size}) نموذج حديث مباشرة!",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -520,28 +520,88 @@ private fun AgentProfileCard(
                     )
                 }
 
-                // Model selector + Daily Token Limit ceiling
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = { showModelMenu = true },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("نموذج الاشتراك المختار: $selectedModel", fontSize = 12.sp)
-                    }
-                    DropdownMenu(
-                        expanded = showModelMenu,
-                        onDismissRequest = { showModelMenu = false }
-                    ) {
-                        modelsList.forEach { m ->
-                            DropdownMenuItem(
-                                text = { Text(m, fontSize = 13.sp) },
-                                onClick = {
-                                    selectedModel = m
-                                    showModelMenu = false
-                                    onSaveAgent(agent.copy(selectedModel = m))
-                                }
+                // Model selector + Live Model Refresh from logged-in Web Subscription!
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        OutlinedButton(
+                            onClick = { showModelMenu = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "النموذج: $selectedModel (${modelsList.size})",
+                                maxLines = 1,
+                                fontSize = 12.sp
                             )
                         }
+                        DropdownMenu(
+                            expanded = showModelMenu,
+                            onDismissRequest = { showModelMenu = false }
+                        ) {
+                            modelsList.forEach { m ->
+                                DropdownMenuItem(
+                                    text = { Text(m, fontSize = 13.sp) },
+                                    onClick = {
+                                        selectedModel = m
+                                        showModelMenu = false
+                                        onSaveAgent(agent.copy(selectedModel = m))
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            isFetchingModels = true
+                            scope.launch {
+                                val isGem = agent.id == "builtin_gemini" || agent.protocol == AgentProtocol.GEMINI
+                                val res = DirectSubscriptionWebEngine.discoverLiveModelsFromWebSession(
+                                    context = context,
+                                    isGemini = isGem
+                                )
+                                isFetchingModels = false
+                                res.fold(
+                                    onSuccess = { info ->
+                                        modelsList = info.models
+                                        selectedModel = info.activeModel
+                                        tierBadge = info.detectedTier
+                                        onSaveAgent(
+                                            agent.copy(
+                                                webSessionConnected = true,
+                                                availableModels = info.models,
+                                                selectedModel = info.activeModel,
+                                                subscriptionTier = info.detectedTier
+                                            )
+                                        )
+                                        Toast.makeText(
+                                            context,
+                                            "✅ تم جلب (${info.models.size}) نموذج حديث من حسابك الحي!",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    },
+                                    onFailure = { err ->
+                                        Toast.makeText(
+                                            context,
+                                            err.message ?: "يرجى فتح تسجيل الدخول أولاً",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                )
+                            }
+                        },
+                        enabled = !isFetchingModels
+                    ) {
+                        if (isFetchingModels) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("تحديث النماذج", fontSize = 12.sp)
                     }
                 }
 

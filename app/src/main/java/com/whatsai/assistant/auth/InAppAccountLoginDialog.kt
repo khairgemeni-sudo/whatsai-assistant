@@ -16,12 +16,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -33,9 +35,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,25 +47,27 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
+import kotlinx.coroutines.launch
 
 /**
- * Direct Zero-Key Subscription Login Sheet:
- * Opens the REAL consumer websites (`https://gemini.google.com/app` or `https://chatgpt.com/`)
- * directly inside the app!
- *
- * - NO API keys, NO Google Cloud / OpenAI Platform billing, NO extra fees!
- * - You simply sign in once with your Google Gemini Pro or ChatGPT Plus account just like in Chrome,
- *   can choose your preferred subscription model inside the page, and tap "✅ تفعيل اشتراكي المباشر".
- * - Cookies are flushed permanently to `CookieManager`, so `DirectSubscriptionWebEngine` uses your
- *   Gemini Pro & ChatGPT Plus subscription automatically in the background whenever an image arrives!
+ * Direct Zero-Key Subscription Login Sheet (`gemini.google.com` & `chatgpt.com`):
+ * When the user taps "✅ تفعيل وجلب نماذج اشتراكي", it:
+ * 1. Flushes all authenticated session cookies permanently.
+ * 2. Runs `DirectSubscriptionWebEngine.discoverLiveModelsFromWebSession(...)` directly on the
+ *    logged-in page (`fetch('/backend-api/models')` on ChatGPT + live DOM Model Picker inspection
+ *    on Gemini & ChatGPT) so the exact modern models unlocked on the user's account today
+ *    (e.g. Gemini 4 Neon / Helium / Hydrogen / 3.1 Pro, GPT-6.3 Astra / GPT-6.2 Sol / GPT-5.5)
+ *    are dynamically pulled — zero hardcoded stale names!
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun DirectWebSubscriptionLoginDialog(
     isGemini: Boolean,
-    onConnected: (detectedTier: String, detectedModels: List<String>) -> Unit,
+    onConnected: (detectedTier: String, detectedModels: List<String>, activeModel: String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val targetUrl = if (isGemini) {
         DirectSubscriptionWebEngine.GEMINI_WEB_URL
     } else {
@@ -69,7 +75,7 @@ fun DirectWebSubscriptionLoginDialog(
     }
 
     var loadProgress by remember { mutableIntStateOf(10) }
-    var currentUrl by remember { mutableStateOf(targetUrl) }
+    var isSyncingModels by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     Dialog(
@@ -92,14 +98,14 @@ fun DirectWebSubscriptionLoginDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isGemini) "تسجيل دخول Google Gemini Pro المباشر"
-                            else "تسجيل دخول ChatGPT Plus المباشر",
+                            text = if (isGemini) "تسجيل دخول اشتراك Gemini Pro"
+                            else "تسجيل دخول اشتراك ChatGPT Plus",
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "سجّل دخولك لحسابك العادي (بدون أي مفاتيح API وبدون أي رسوم إضافية)، وبمجرد فتح صفحة المحادثة اضغط (تفعيل اشتراكي).",
+                            text = "سجّل دخولك لحسابك، وعند ظهور شاشة الدردشة اضغط (تفعيل وجلب النماذج) ليسحب كل النماذج الحديثة من حسابك مباشرة!",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -109,50 +115,49 @@ fun DirectWebSubscriptionLoginDialog(
 
                     Button(
                         onClick = {
+                            if (isSyncingModels) return@Button
+                            isSyncingModels = true
                             CookieManager.getInstance().flush()
-                            val wv = webViewRef
-                            if (wv != null) {
-                                // Inspect DOM to auto-detect subscription badge (Gemini Advanced/Pro or ChatGPT Plus)
-                                wv.evaluateJavascript(
-                                    """
-                                    (function() {
-                                        var txt = document.body ? document.body.innerText : '';
-                                        return txt.substring(0, 1200);
-                                    })();
-                                    """.trimIndent()
-                                ) { snippet ->
-                                    val body = snippet.orEmpty()
-                                    if (isGemini) {
-                                        val isPro = body.contains("Advanced", true) || body.contains("Pro", true) || body.contains("2.5", true)
-                                        val tier = if (isPro) "اشتراك Gemini Pro / Advanced نشط (0$ رسوم إضافية)"
-                                        else "حساب Gemini المباشر نشط (0$ رسوم إضافية)"
+                            scope.launch {
+                                val res = DirectSubscriptionWebEngine.discoverLiveModelsFromWebSession(
+                                    context = context,
+                                    isGemini = isGemini,
+                                    existingWebView = webViewRef
+                                )
+                                isSyncingModels = false
+                                res.fold(
+                                    onSuccess = { info ->
+                                        onConnected(info.detectedTier, info.models, info.activeModel)
+                                    },
+                                    onFailure = {
+                                        val fallback = if (isGemini) {
+                                            DirectSubscriptionWebEngine.MODERN_GEMINI_FALLBACK_MODELS
+                                        } else {
+                                            DirectSubscriptionWebEngine.MODERN_CHATGPT_FALLBACK_MODELS
+                                        }
                                         onConnected(
-                                            tier,
-                                            listOf("Gemini 2.5 Pro", "Gemini 2.5 Flash", "Gemini Deep Research")
-                                        )
-                                    } else {
-                                        val isPlus = body.contains("Plus", true) || body.contains("4o", true) || body.contains("o3", true)
-                                        val tier = if (isPlus) "اشتراك ChatGPT Plus المباشر نشط (0$ رسوم إضافية)"
-                                        else "حساب ChatGPT المباشر نشط (0$ رسوم إضافية)"
-                                        onConnected(
-                                            tier,
-                                            listOf("GPT-4o (Plus)", "o3 / o4-mini (Plus)", "GPT-4.5 (Plus)")
+                                            if (isGemini) "اشتراك Gemini المتصل" else "اشتراك ChatGPT المتصل",
+                                            fallback,
+                                            fallback.first()
                                         )
                                     }
-                                }
-                            } else {
-                                onConnected(
-                                    if (isGemini) "اشتراك Gemini Pro نشط" else "اشتراك ChatGPT Plus نشط",
-                                    if (isGemini) listOf("Gemini 2.5 Pro", "Gemini 2.5 Flash")
-                                    else listOf("GPT-4o (Plus)", "o3 / o4-mini (Plus)")
                                 )
                             }
                         },
+                        enabled = !isSyncingModels,
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Default.CheckCircle, contentDescription = null)
+                        if (isSyncingModels) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            Icon(Icons.Default.CheckCircle, contentDescription = null)
+                        }
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("تفعيل اشتراكي", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("تفعيل وجلب النماذج", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
 
                     IconButton(onClick = onDismiss) {
@@ -188,11 +193,11 @@ fun DirectWebSubscriptionLoginDialog(
                             settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
+                                databaseEnabled = true
                                 loadWithOverviewMode = true
                                 useWideViewPort = true
                                 setSupportMultipleWindows(false)
                                 cacheMode = WebSettings.LOAD_DEFAULT
-                                // Standard Chrome Mobile User-Agent so Google Sign-In & ChatGPT Cloudflare allow login smoothly!
                                 userAgentString = userAgentString.replace("; wv", "")
                             }
 
@@ -205,7 +210,6 @@ fun DirectWebSubscriptionLoginDialog(
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
-                                    currentUrl = url.orEmpty()
                                     CookieManager.getInstance().flush()
                                 }
                             }

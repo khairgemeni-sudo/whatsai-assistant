@@ -102,10 +102,13 @@ import com.whatsai.assistant.data.QaVaultDatabase
 import com.whatsai.assistant.pipeline.ImageQuestionPipeline
 import com.whatsai.assistant.service.AssistantMonitorService
 import com.whatsai.assistant.service.WhatsAppNotificationListener
+import android.widget.FrameLayout
+import androidx.compose.ui.viewinterop.AndroidView
 import com.whatsai.assistant.ui.AgentsAndQuotasTab
 import com.whatsai.assistant.ui.DirectAgentChatTab
 import com.whatsai.assistant.ui.QaVaultTab
 import com.whatsai.assistant.ui.theme.WhatsAITheme
+import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
@@ -152,7 +155,7 @@ fun WhatsAIMainApp() {
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("WhatsAI Pro v2.0", fontWeight = FontWeight.Bold)
+                        Text("WhatsAI Pro v2.2", fontWeight = FontWeight.Bold)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -194,6 +197,18 @@ fun WhatsAIMainApp() {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            // 1x1 Window-attached container so background WebViews execute streaming SSE/JS without Chromium throttling!
+            AndroidView(
+                modifier = Modifier.size(1.dp),
+                factory = { ctx ->
+                    FrameLayout(ctx).apply {
+                        clipChildren = true
+                        alpha = 0.01f
+                        DirectSubscriptionWebEngine.attachActivityHost(this)
+                    }
+                }
+            )
+
             when (selectedTab) {
                 0 -> ControlHomeTab(
                     settings = settings,
@@ -211,7 +226,8 @@ fun WhatsAIMainApp() {
                 3 -> DirectAgentChatTab(
                     settings = settings,
                     prefs = prefs,
-                    vaultDb = vaultDb
+                    vaultDb = vaultDb,
+                    onOpenAgentsTab = { selectedTab = 1 }
                 )
             }
         }

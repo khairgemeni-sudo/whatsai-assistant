@@ -131,24 +131,27 @@ class CustomAiClient {
             }
 
             val sorted = discovered.sortedBy { name ->
+                val lower = name.lowercase()
                 when {
-                    name.contains("2.5-pro") -> 0
-                    name.contains("2.5-flash") -> 1
-                    name.contains("2.0-flash") -> 2
-                    name.contains("1.5-pro") -> 3
-                    else -> 4
+                    lower.contains("neon") || lower.contains("gemini-4") -> 0
+                    lower.contains("helium") || lower.contains("hydrogen") || lower.contains("argon") || lower.contains("carbon") -> 1
+                    lower.contains("3.1-pro") || lower.contains("3.0-pro") || lower.contains("gemini-3") -> 2
+                    lower.contains("2.5-pro") -> 3
+                    lower.contains("2.5-flash") -> 4
+                    else -> 5
                 }
             }
 
-            val hasAdvancedPro = sorted.any { it.contains("2.5-pro") || it.contains("ultra") || it.contains("exp") }
-            val tier = if (hasAdvancedPro) {
-                "Gemini Advanced / Pro Tier"
-            } else {
-                "Gemini Standard Tier"
+            val hasAdvancedPro = sorted.any {
+                it.contains("neon", true) || it.contains("gemini-4", true) ||
+                    it.contains("3.1", true) || it.contains("pro", true) || it.contains("ultra", true)
             }
-            val recommended = sorted.firstOrNull { it.contains("2.5-flash") }
-                ?: sorted.firstOrNull { it.contains("2.5-pro") }
-                ?: sorted.first()
+            val tier = if (hasAdvancedPro) {
+                "Gemini Pro / Advanced (${sorted.size} نموذج حديث)"
+            } else {
+                "Gemini Standard (${sorted.size} نموذج متاح)"
+            }
+            val recommended = sorted.first()
 
             return DiscoveredAccountInfo(
                 models = sorted,
@@ -225,7 +228,14 @@ class CustomAiClient {
                 throw IllegalStateException("الاتصال ناجح ولكن القائمة لم تُرجع نماذج محادثة.")
             }
 
-            val priorityOrder = listOf("gpt-4.1", "gpt-4o", "o3", "o4-mini", "claude-3.7", "gemini-2.5", "llama-3.3", "deepseek")
+            val priorityOrder = listOf(
+                "gpt-6.3", "astra", "gpt-6.2", "sol", "gpt-6",
+                "gpt-5.5", "gpt-5.4", "gpt-5",
+                "o4", "o3",
+                "claude-4", "claude-3.7",
+                "gemini-4", "neon", "helium", "gemini-3",
+                "gpt-4.1", "gpt-4o", "deepseek", "llama"
+            )
             val sorted = models.distinct().sortedWith(
                 compareBy<String> { m ->
                     val idx = priorityOrder.indexOfFirst { m.contains(it, ignoreCase = true) }
@@ -234,23 +244,22 @@ class CustomAiClient {
             )
 
             val hasFlagship = sorted.any {
-                it.contains("gpt-4o", true) || it.contains("gpt-4.1", true) || it.contains("o3", true) || it.contains("o1", true)
+                it.contains("gpt-6", true) || it.contains("gpt-5", true) ||
+                    it.contains("astra", true) || it.contains("o3", true) || it.contains("o4", true) || it.contains("gpt-4o", true)
             }
             val detectedTier = when {
-                baseUrl.contains("openai.com", true) && hasFlagship -> "ChatGPT Plus / Pro Tier (Full GPT-4o & Reasoning)"
-                baseUrl.contains("openai.com", true) -> "OpenAI Standard Tier"
+                baseUrl.contains("openai.com", true) && hasFlagship -> "ChatGPT Plus / Pro (${sorted.size} نموذج حديث)"
+                baseUrl.contains("openai.com", true) -> "OpenAI Standard (${sorted.size} نموذج)"
                 else -> "اشتراك مخصص نشط (${sorted.size} نموذج متاح)"
             }
 
-            val recommended = sorted.firstOrNull { it.equals("gpt-4o", true) }
-                ?: sorted.firstOrNull { it.contains("gpt-4o-mini", true) }
-                ?: sorted.first()
+            val recommended = sorted.first()
 
             return DiscoveredAccountInfo(
                 models = sorted,
                 recommendedModel = recommended,
                 detectedTier = detectedTier,
-                suggestedDailyTokenLimit = dailyTokenLimitFromApi ?: if (hasFlagship) 1_000_000L else 500_000L
+                suggestedDailyTokenLimit = dailyTokenLimitFromApi ?: if (hasFlagship) 1_500_000L else 500_000L
             )
         }
     }
@@ -297,6 +306,7 @@ class CustomAiClient {
                     context = context,
                     isGemini = isGemini,
                     promptText = structuredInstruction,
+                    selectedModel = agent.selectedModel,
                     bitmap = bitmap
                 ).getOrThrow()
                 webAnswer to (estimateTokens(structuredInstruction + webAnswer) + 250)
@@ -337,6 +347,7 @@ class CustomAiClient {
                     context = context,
                     isGemini = isGemini,
                     promptText = userMessage,
+                    selectedModel = agent.selectedModel,
                     bitmap = null
                 ).getOrThrow()
                 ChatCompletionResult(
