@@ -1,7 +1,10 @@
 package com.whatsai.assistant.ui
 
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +29,8 @@ import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,6 +45,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -55,6 +62,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.whatsai.assistant.ai.CustomAiClient
 import com.whatsai.assistant.auth.DirectWebSubscriptionLoginDialog
 import com.whatsai.assistant.data.AgentProtocol
@@ -67,11 +75,12 @@ import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
 import kotlinx.coroutines.launch
 
 /**
- * Interactive Multi-Agent Chat Tab (v2.2):
- * - Auto-syncs active browser cookies so if you logged into Gemini Pro or ChatGPT Plus, chat works immediately!
- * - Includes an inline 1-tap "تسجيل دخول الحساب" banner right inside the Chat tab if the selected agent isn't signed in yet!
- * - Includes an inline "تحديث النماذج" button right next to the model dropdown so you can pull the newest
- *   Gemini 4 (Neon / Helium / Hydrogen / 3.1 Pro) or ChatGPT (GPT-6.3 Astra / GPT-6.2 Sol / GPT-5.5) models anytime!
+ * Interactive Multi-Agent Chat Tab (v2.3):
+ * - Displays real-time step progress ("1/4 فتح الجلسة...", "3/4 نقر زر الإرسال...", "4/4 استلام الإجابة الحية...")
+ * - Includes a **"👁 وضع الجلسة الحية (Live Web View)"** toggle button right in the header!
+ *   With 1 tap, you can either chat via native WhatsAI bubbles OR switch to the live interactive
+ *   `gemini.google.com` / `chatgpt.com` web session directly inside the tab (ideal if Cloudflare or Google
+ *   ever asks for a 1-tap check, or if you want to interact directly with the live web UI!).
  */
 @Composable
 fun DirectAgentChatTab(
@@ -86,12 +95,13 @@ fun DirectAgentChatTab(
     val aiClient = remember { CustomAiClient() }
 
     val allChats by vaultDb.chatListFlow.collectAsState()
+    val liveEngineProgress by DirectSubscriptionWebEngine.liveProgress.collectAsState()
+
     val selectedAgent = settings.agents.firstOrNull { it.id == settings.activeChatAgentId }
         ?: settings.agents.first()
 
     val isGeminiAgent = selectedAgent.id == "builtin_gemini" || selectedAgent.protocol == AgentProtocol.GEMINI
 
-    // Automatically recognize existing cookies so chat never blocks if user already signed in
     LaunchedEffect(selectedAgent.id) {
         if (selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION && !selectedAgent.webSessionConnected) {
             if (DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)) {
@@ -109,7 +119,17 @@ fun DirectAgentChatTab(
     var isRefreshingModels by remember { mutableStateOf(false) }
     var showModelSelector by remember { mutableStateOf(false) }
     var showInlineLoginSheet by remember { mutableStateOf(false) }
+    var showLiveWebSessionMirror by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+
+    // When user closes Live Web Mirror, return the shared WebView cleanly to the background host
+    DisposableEffect(showLiveWebSessionMirror, isGeminiAgent) {
+        onDispose {
+            if (showLiveWebSessionMirror) {
+                DirectSubscriptionWebEngine.restoreWebViewToBackgroundHost(context, isGeminiAgent)
+            }
+        }
+    }
 
     if (showInlineLoginSheet) {
         DirectWebSubscriptionLoginDialog(
@@ -171,20 +191,50 @@ fun DirectAgentChatTab(
                         color = MaterialTheme.colorScheme.primary
                     )
 
-                    IconButton(
-                        onClick = {
-                            scope.launch {
-                                vaultDb.clearChatForAgent(selectedAgent.id)
-                                Toast.makeText(context, "تم مسح محادثة ${selectedAgent.name}", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = "مسح المحادثة")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                            FilterChip(
+                                selected = showLiveWebSessionMirror,
+                                onClick = {
+                                    val next = !showLiveWebSessionMirror
+                                    showLiveWebSessionMirror = next
+                                    if (!next) {
+                                        DirectSubscriptionWebEngine.restoreWebViewToBackgroundHost(context, isGeminiAgent)
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (showLiveWebSessionMirror) Icons.Default.VisibilityOff
+                                        else Icons.Default.Visibility,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = if (showLiveWebSessionMirror) "إخفاء الجلسة" else "معاينة الجلسة",
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+
+                        IconButton(
+                            onClick = {
+                                scope.launch {
+                                    vaultDb.clearChatForAgent(selectedAgent.id)
+                                    Toast.makeText(context, "تم مسح محادثة ${selectedAgent.name}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(Icons.Default.DeleteSweep, contentDescription = "مسح المحادثة")
+                        }
                     }
                 }
 
-                // Horizontally scrollable Agent chips so all agents fit cleanly
+                // Horizontally scrollable Agent chips
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
@@ -195,6 +245,7 @@ fun DirectAgentChatTab(
                         FilterChip(
                             selected = agent.id == selectedAgent.id,
                             onClick = {
+                                showLiveWebSessionMirror = false
                                 scope.launch { prefs.setActiveChatAgent(agent.id) }
                             },
                             label = {
@@ -207,7 +258,6 @@ fun DirectAgentChatTab(
                     }
                 }
 
-                // Inline Login prompt right inside Chat tab if selected agent isn't signed in yet!
                 if (!selectedAgent.isReady()) {
                     Button(
                         onClick = {
@@ -229,7 +279,7 @@ fun DirectAgentChatTab(
                     }
                 }
 
-                // Choose specific Model + Live Refresh button right next to it
+                // Choose specific Model + Live Refresh button
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -330,160 +380,210 @@ fun DirectAgentChatTab(
             }
         }
 
-        // Chat Message Bubbles List
-        LazyColumn(
-            state = listState,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-        ) {
-            if (agentMessages.isEmpty()) {
-                item {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp)
-                    ) {
-                        Text(
-                            text = if (selectedAgent.isReady()) {
-                                "ابدأ الدردشة الآن مع (${selectedAgent.name} • ${selectedAgent.selectedModel})! انقر على أي رد لنسخه."
-                            } else {
-                                "اضغط زر (تسجيل دخول ${selectedAgent.name}) بالأعلى لتفعيل الدردشة المباشرة وجلب جميع نماذج اشتراكك الحديثة."
-                            },
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            items(agentMessages, key = { it.id }) { msg ->
-                ChatBubbleRow(
-                    msg = msg,
-                    onCopy = {
-                        clipboard.setText(AnnotatedString(msg.content))
-                        Toast.makeText(context, "تم نسخ الرسالة", Toast.LENGTH_SHORT).show()
+        // Either show Live Interactive Web Session Mirror OR Native Chat Bubbles!
+        if (showLiveWebSessionMirror && selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp))
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            val wv = DirectSubscriptionWebEngine.getLiveSessionWebView(ctx, isGeminiAgent)
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            wv.alpha = 1f
+                            addView(
+                                wv,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                            val expectedHost = if (isGeminiAgent) "gemini.google.com" else "chatgpt.com"
+                            if (!wv.url.orEmpty().contains(expectedHost)) {
+                                wv.loadUrl(
+                                    if (isGeminiAgent) DirectSubscriptionWebEngine.GEMINI_WEB_URL
+                                    else DirectSubscriptionWebEngine.CHATGPT_WEB_URL
+                                )
+                            }
+                        }
+                    },
+                    update = { container ->
+                        val wv = DirectSubscriptionWebEngine.getLiveSessionWebView(container.context, isGeminiAgent)
+                        if (wv.parent !== container) {
+                            (wv.parent as? ViewGroup)?.removeView(wv)
+                            container.removeAllViews()
+                            wv.alpha = 1f
+                            container.addView(
+                                wv,
+                                FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            )
+                        }
                     }
                 )
             }
+        } else {
+            // Native Chat Message Bubbles List
+            LazyColumn(
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                if (agentMessages.isEmpty()) {
+                    item {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp)
+                        ) {
+                            Text(
+                                text = if (selectedAgent.isReady()) {
+                                    "ابدأ الدردشة الآن مع (${selectedAgent.name} • ${selectedAgent.selectedModel})! كما يمكنك الضغط على (👁 معاينة الجلسة) بالأعلى لرؤية صفحة حسابك الحية مباشرة."
+                                } else {
+                                    "اضغط زر (تسجيل دخول ${selectedAgent.name}) بالأعلى لتفعيل الدردشة المباشرة وجلب جميع نماذج اشتراكك الحديثة."
+                                },
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
 
-            if (isSending) {
-                item {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "جاري استلام الرد من ${selectedAgent.selectedModel}...",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                items(agentMessages, key = { it.id }) { msg ->
+                    ChatBubbleRow(
+                        msg = msg,
+                        onCopy = {
+                            clipboard.setText(AnnotatedString(msg.content))
+                            Toast.makeText(context, "تم نسخ الرسالة", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                }
+
+                if (isSending) {
+                    item {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = liveEngineProgress.ifBlank { "جاري استلام الرد من ${selectedAgent.selectedModel}..." },
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        // Chat Input Bar
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            OutlinedTextField(
-                value = inputMessage,
-                onValueChange = { inputMessage = it },
-                placeholder = { Text("اكتب رسالتك إلى ${selectedAgent.selectedModel}...") },
-                maxLines = 4,
-                modifier = Modifier.weight(1f)
-            )
-
-            Button(
-                onClick = {
-                    val promptText = inputMessage.trim()
-                    if (promptText.isEmpty() || isSending) return@Button
-
-                    if (!selectedAgent.isReady() && selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
-                        // Check if cookies already exist before prompting login
-                        if (!DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)) {
-                            showInlineLoginSheet = true
-                            return@Button
-                        }
-                    }
-
-                    inputMessage = ""
-                    isSending = true
-                    scope.launch {
-                        val readyAgent = if (!selectedAgent.webSessionConnected &&
-                            selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION &&
-                            DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)
-                        ) {
-                            val activated = selectedAgent.copy(webSessionConnected = true)
-                            prefs.upsertAgent(activated)
-                            activated
-                        } else {
-                            selectedAgent
-                        }
-
-                        val userItem = ChatMessageItem(
-                            agentId = readyAgent.id,
-                            agentName = readyAgent.name,
-                            modelName = readyAgent.selectedModel,
-                            isUser = true,
-                            content = promptText
-                        )
-                        vaultDb.insertChatMessage(userItem)
-
-                        val res = aiClient.sendChatMessage(
-                            context = context,
-                            agent = readyAgent,
-                            history = agentMessages,
-                            userMessage = promptText,
-                            systemPrompt = settings.systemPrompt
-                        )
-
-                        res.fold(
-                            onSuccess = { reply ->
-                                prefs.recordTokenUsage(readyAgent.id, reply.tokensUsed)
-                                vaultDb.insertChatMessage(
-                                    ChatMessageItem(
-                                        agentId = readyAgent.id,
-                                        agentName = readyAgent.name,
-                                        modelName = readyAgent.selectedModel,
-                                        isUser = false,
-                                        content = reply.replyText,
-                                        tokensUsed = reply.tokensUsed
-                                    )
-                                )
-                            },
-                            onFailure = { err ->
-                                vaultDb.insertChatMessage(
-                                    ChatMessageItem(
-                                        agentId = readyAgent.id,
-                                        agentName = readyAgent.name,
-                                        modelName = readyAgent.selectedModel,
-                                        isUser = false,
-                                        content = "⚠️ ${err.message ?: "تعذر الاتصال بالوكيل"}"
-                                    )
-                                )
-                            }
-                        )
-                        isSending = false
-                    }
-                },
-                enabled = !isSending && inputMessage.isNotBlank()
+            // Native Chat Input Bar
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                if (isSending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary
-                    )
-                } else {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "إرسال")
+                OutlinedTextField(
+                    value = inputMessage,
+                    onValueChange = { inputMessage = it },
+                    placeholder = { Text("اكتب رسالتك إلى ${selectedAgent.selectedModel}...") },
+                    maxLines = 4,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Button(
+                    onClick = {
+                        val promptText = inputMessage.trim()
+                        if (promptText.isEmpty() || isSending) return@Button
+
+                        if (!selectedAgent.isReady() && selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                            if (!DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)) {
+                                showInlineLoginSheet = true
+                                return@Button
+                            }
+                        }
+
+                        inputMessage = ""
+                        isSending = true
+                        scope.launch {
+                            val readyAgent = if (!selectedAgent.webSessionConnected &&
+                                selectedAgent.authMode == AuthMode.WEB_SUBSCRIPTION &&
+                                DirectSubscriptionWebEngine.hasActiveCookies(isGeminiAgent)
+                            ) {
+                                val activated = selectedAgent.copy(webSessionConnected = true)
+                                prefs.upsertAgent(activated)
+                                activated
+                            } else {
+                                selectedAgent
+                            }
+
+                            val userItem = ChatMessageItem(
+                                agentId = readyAgent.id,
+                                agentName = readyAgent.name,
+                                modelName = readyAgent.selectedModel,
+                                isUser = true,
+                                content = promptText
+                            )
+                            vaultDb.insertChatMessage(userItem)
+
+                            val res = aiClient.sendChatMessage(
+                                context = context,
+                                agent = readyAgent,
+                                history = agentMessages,
+                                userMessage = promptText,
+                                systemPrompt = settings.systemPrompt
+                            )
+
+                            res.fold(
+                                onSuccess = { reply ->
+                                    prefs.recordTokenUsage(readyAgent.id, reply.tokensUsed)
+                                    vaultDb.insertChatMessage(
+                                        ChatMessageItem(
+                                            agentId = readyAgent.id,
+                                            agentName = readyAgent.name,
+                                            modelName = readyAgent.selectedModel,
+                                            isUser = false,
+                                            content = reply.replyText,
+                                            tokensUsed = reply.tokensUsed
+                                        )
+                                    )
+                                },
+                                onFailure = { err ->
+                                    vaultDb.insertChatMessage(
+                                        ChatMessageItem(
+                                            agentId = readyAgent.id,
+                                            agentName = readyAgent.name,
+                                            modelName = readyAgent.selectedModel,
+                                            isUser = false,
+                                            content = "⚠️ ${err.message ?: "تعذر الاتصال بالوكيل"}"
+                                        )
+                                    )
+                                }
+                            )
+                            isSending = false
+                        }
+                    },
+                    enabled = !isSending && inputMessage.isNotBlank()
+                ) {
+                    if (isSending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                    } else {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "إرسال")
+                    }
                 }
             }
         }

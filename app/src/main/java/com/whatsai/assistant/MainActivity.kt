@@ -155,7 +155,7 @@ fun WhatsAIMainApp() {
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("WhatsAI Pro v2.2", fontWeight = FontWeight.Bold)
+                        Text("WhatsAI Pro v2.3", fontWeight = FontWeight.Bold)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -197,13 +197,16 @@ fun WhatsAIMainApp() {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // 1x1 Window-attached container so background WebViews execute streaming SSE/JS without Chromium throttling!
+            // Full mobile viewport host (alpha 0.01f, non-clickable to user touches) behind UI so WebView buttons have genuine coordinates for OS MotionEvent tapping!
             AndroidView(
-                modifier = Modifier.size(1.dp),
+                modifier = Modifier
+                    .width(360.dp)
+                    .height(640.dp),
                 factory = { ctx ->
                     FrameLayout(ctx).apply {
-                        clipChildren = true
                         alpha = 0.01f
+                        isClickable = false
+                        isFocusable = false
                         DirectSubscriptionWebEngine.attachActivityHost(this)
                     }
                 }
