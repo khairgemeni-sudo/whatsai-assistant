@@ -2,20 +2,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Network access for custom AI API (Gemini / OpenAI / Custom Endpoint) -->
+    <!-- Network access for Gemini, ChatGPT / OpenAI, and any Custom AI Provider -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Foreground service to monitor incoming WhatsApp images ONLY when user turns ON the switch -->
+    <!-- Foreground service to monitor incoming images (Camera, Gallery, WhatsApp, Screenshots) ONLY when enabled -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
-    <!-- Post heads-up answers directly while inside WhatsApp -->
+    <!-- Post heads-up answers directly while inside WhatsApp or Camera -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Optional Floating Bubble overlay over WhatsApp -->
+    <!-- Optional Floating Bubble overlay over WhatsApp & other apps -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
-    <!-- Media access to read newly received WhatsApp images when enabled -->
+    <!-- Media access to read newly added images in Gallery (Camera, WhatsApp, Downloads, Screenshots) -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -24,6 +24,8 @@
     <application
         android:name=".WhatsAIApp"
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@drawable/ic_assistant_logo"
         android:label="@string/app_name"
         android:roundIcon="@drawable/ic_assistant_logo"
@@ -34,6 +36,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.WhatsAIAssistant">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -41,7 +44,7 @@
             </intent-filter>
         </activity>
 
-        <!-- 1. Notification Listener: Instantly catches WhatsApp image notifications & inline thumbnails -->
+        <!-- 1. Notification Listener: Instantly catches WhatsApp & messaging image notifications -->
         <service
             android:name=".service.WhatsAppNotificationListener"
             android:exported="true"
@@ -52,13 +55,13 @@
             </intent-filter>
         </service>
 
-        <!-- 2. Master Foreground Controller + MediaStore Observer (with Quick Stop button) -->
+        <!-- 2. Master Foreground Controller + Universal Gallery/Camera/WhatsApp Observer -->
         <service
             android:name=".service.AssistantMonitorService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- 3. Floating Bubble Overlay Service (appears directly on top of WhatsApp) -->
+        <!-- 3. Floating Bubble Overlay Service -->
         <service
             android:name=".overlay.FloatingBubbleService"
             android:exported="false" />

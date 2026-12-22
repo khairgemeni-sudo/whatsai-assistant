@@ -25,19 +25,22 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Foreground Monitor Service controlled 100% by the user:
- * - Runs ONLY when the user turns ON the assistant.
- * - Watches `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` for brand-new images saved into
- *   `WhatsApp Images`. Why is this critical? Because when the user is ALREADY inside an open
- *   WhatsApp chat, WhatsApp often suppresses system notifications! MediaStore catches the image
- *   the exact second it arrives while you are chatting inside WhatsApp.
- * - Displays a quiet status notification with a 1-tap "إيقاف المساعد (Stop)" button.
+ * Universal Gallery / Camera / WhatsApp Foreground Monitor:
+ * - Runs ONLY while the user turns ON the assistant.
+ * - Watches `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` for ANY image newly added to the device
+ *   AFTER the assistant was turned ON (`dateAdded >= serviceStartEpochSec` or `id > baselineMaxImageId`):
+ *   * Camera photos (`DCIM/Camera`)
+ *   * WhatsApp received or copied/saved images (`WhatsApp Images`)
+ *   * Screenshots (`Screenshots`) or downloaded exam/question images (`Download`, `Pictures`)
+ * - Automatically detects the source label (الكاميرا / واتساب / لقطة شاشة / المعرض), checks if it contains
+ *   a question via the selected AI Agent(s), and delivers Question + Correct Answer immediately!
  */
 class AssistantMonitorService : LifecycleService() {
 
     private var mediaObserver: ContentObserver? = null
     private var debounceJob: Job? = null
     private var serviceStartEpochSec: Long = 0L
+    private var lastProcessedMediaId: Long = -1L
 
     companion object {
         const val ACTION_START = "com.whatsai.assistant.action.START_MONITOR"
@@ -61,7 +64,10 @@ class AssistantMonitorService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         serviceStartEpochSec = System.currentTimeMillis() / 1000L
-        registerWhatsAppMediaObserver()
+        lifecycleScope.launch(Dispatchers.IO) {
+            lastProcessedMediaId = queryCurrentMaxMediaId()
+        }
+        registerUniversalGalleryObserver()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -81,13 +87,27 @@ class AssistantMonitorService : LifecycleService() {
             else -> {
                 val notification = AnswerNotificationHelper.buildMonitorForegroundNotification(this)
                 startForeground(AnswerNotificationHelper.MONITOR_NOTIFICATION_ID, notification)
-                AnswerHistoryRepository.setStatus("المساعد نشط الآن ويراقب صور واتساب الجديدة")
+                AnswerHistoryRepository.setStatus("نشط الآن: يراقب أي صورة جديدة (الكاميرا • واتساب • المعرض)")
             }
         }
         return START_STICKY
     }
 
-    private fun registerWhatsAppMediaObserver() {
+    private fun queryCurrentMaxMediaId(): Long {
+        return runCatching {
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Images.Media._ID),
+                null,
+                null,
+                "${MediaStore.Images.Media._ID} DESC"
+            )?.use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+    }
+
+    private fun registerUniversalGalleryObserver() {
         if (mediaObserver != null) return
 
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
@@ -95,9 +115,9 @@ class AssistantMonitorService : LifecycleService() {
                 super.onChange(selfChange, uri)
                 debounceJob?.cancel()
                 debounceJob = lifecycleScope.launch {
-                    // Brief delay so WhatsApp finishes flushing the JPEG file to disk
-                    delay(450)
-                    inspectLatestWhatsAppImage()
+                    // Wait briefly so Camera or WhatsApp finishes writing the image file
+                    delay(500)
+                    inspectNewlyAddedGalleryImage()
                 }
             }
         }
@@ -112,19 +132,22 @@ class AssistantMonitorService : LifecycleService() {
         }
     }
 
-    private suspend fun inspectLatestWhatsAppImage() = withContext(Dispatchers.IO) {
-        val prefs = AssistantPreferences(applicationContext).getSnapshot()
-        if (!prefs.isEnabled) return@withContext
+    private suspend fun inspectNewlyAddedGalleryImage() = withContext(Dispatchers.IO) {
+        val settings = AssistantPreferences(applicationContext).getSnapshot()
+        if (!settings.isEnabled) return@withContext
 
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media.RELATIVE_PATH,
-            MediaStore.Images.Media.DATE_ADDED
-        )
+        val projection = buildList {
+            add(MediaStore.Images.Media._ID)
+            add(MediaStore.Images.Media.DISPLAY_NAME)
+            add(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            add(MediaStore.Images.Media.DATE_ADDED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(MediaStore.Images.Media.RELATIVE_PATH)
+                add(MediaStore.Images.Media.IS_PENDING)
+            }
+        }.toTypedArray()
 
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        val sortOrder = "${MediaStore.Images.Media._ID} DESC"
 
         runCatching {
             contentResolver.query(
@@ -139,37 +162,58 @@ class AssistantMonitorService : LifecycleService() {
                 val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
                 val name = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)).orEmpty()
                 val bucket = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)).orEmpty()
-                val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)).orEmpty()
-                } else ""
                 val dateAdded = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED))
 
-                // Only inspect images added AFTER the user turned the assistant ON
-                if (dateAdded < serviceStartEpochSec - 3) return@use
+                val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val isPending = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.IS_PENDING))
+                    if (isPending == 1) return@use // Wait until file finishes flushing
+                    cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)).orEmpty()
+                } else ""
 
-                val isFromWhatsApp = bucket.contains("WhatsApp", ignoreCase = true) ||
-                    relPath.contains("WhatsApp", ignoreCase = true) ||
-                    name.startsWith("IMG-", ignoreCase = true) && relPath.contains("com.whatsapp", ignoreCase = true)
+                // Strictly only process images added AFTER the assistant was turned ON!
+                val isAddedAfterStart = (lastProcessedMediaId >= 0 && id > lastProcessedMediaId) ||
+                    (dateAdded >= serviceStartEpochSec - 2)
+                if (!isAddedAfterStart) return@use
 
-                // Exclude Sent folder so we only answer RECEIVED WhatsApp images
-                val isSentByMe = relPath.contains("/Sent", ignoreCase = true) ||
-                    bucket.equals("Sent", ignoreCase = true)
+                val isWhatsApp = bucket.contains("WhatsApp", true) ||
+                    relPath.contains("WhatsApp", true) ||
+                    relPath.contains("com.whatsapp", true)
 
-                if (isFromWhatsApp && !isSentByMe) {
-                    val contentUri = Uri.withAppendedPath(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        id.toString()
+                if (!settings.monitorAllGalleryImages && !isWhatsApp) {
+                    return@use
+                }
+
+                // Skip WhatsApp outgoing /Sent folder unless user explicitly copied it to gallery
+                val isWhatsAppSent = isWhatsApp && (relPath.contains("/Sent", true) || bucket.equals("Sent", true))
+                if (isWhatsAppSent) return@use
+
+                lastProcessedMediaId = maxOf(lastProcessedMediaId, id)
+
+                val sourceLabel = classifyImageSource(bucket, relPath, name)
+                val contentUri = Uri.withAppendedPath(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    id.toString()
+                )
+
+                decodeBitmap(contentUri)?.let { bitmap ->
+                    ImageQuestionPipeline.processIncomingWhatsAppImage(
+                        context = applicationContext,
+                        bitmap = bitmap,
+                        senderName = sourceLabel,
+                        sourceKey = "mediastore_$id"
                     )
-                    decodeBitmap(contentUri)?.let { bitmap ->
-                        ImageQuestionPipeline.processIncomingWhatsAppImage(
-                            context = applicationContext,
-                            bitmap = bitmap,
-                            senderName = "واتساب (صورة واردة)",
-                            sourceKey = "mediastore_$id"
-                        )
-                    }
                 }
             }
+        }
+    }
+
+    private fun classifyImageSource(bucket: String, relPath: String, name: String): String {
+        val combined = "$bucket $relPath $name"
+        return when {
+            combined.contains("WhatsApp", ignoreCase = true) -> "صورة واتساب"
+            combined.contains("Camera", ignoreCase = true) || combined.contains("DCIM", ignoreCase = true) -> "كاميرا الهاتف"
+            combined.contains("Screenshot", ignoreCase = true) -> "لقطة شاشة"
+            else -> "معرض الصور (${bucket.ifBlank { "جديد" }})"
         }
     }
 

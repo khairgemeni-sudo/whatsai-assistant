@@ -2,8 +2,10 @@ package com.whatsai.assistant.ai
 
 import android.graphics.Bitmap
 import android.util.Base64
-import com.whatsai.assistant.data.AiProvider
-import com.whatsai.assistant.data.AssistantSettings
+import com.whatsai.assistant.data.AgentProtocol
+import com.whatsai.assistant.data.AiAgentProfile
+import com.whatsai.assistant.data.AuthMode
+import com.whatsai.assistant.data.ChatMessageItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -15,64 +17,335 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
+data class DiscoveredAccountInfo(
+    val models: List<String>,
+    val recommendedModel: String,
+    val detectedTier: String,
+    val suggestedDailyTokenLimit: Long? = null
+)
+
+data class StructuredImageQaResult(
+    val isQuestionFound: Boolean,
+    val extractedQuestion: String,
+    val correctAnswer: String,
+    val tokensUsed: Int
+)
+
+data class ChatCompletionResult(
+    val replyText: String,
+    val tokensUsed: Int
+)
+
 /**
- * Connects to Custom AI (Google Gemini Multimodal API or any OpenAI-Compatible Custom Endpoint).
- * Sends BOTH the image (Base64 JPEG) and any locally-extracted OCR text + custom System Prompt,
- * ensuring 100% accuracy for Arabic text, English text, exams, screenshots, and diagrams.
+ * Multi-Agent AI Engine supporting:
+ * 1. Auto-discovery of all available models + subscription tier from ANY provider URL + Key/OAuth token
+ *    (Google Gemini Account, ChatGPT/OpenAI Account, OpenRouter, Groq, DeepSeek, Together, Mistral, Ollama, etc.).
+ * 2. Structured Image Analysis: inspects any newly added image, determines whether it contains a question/problem,
+ *    extracts the exact Question + Correct Answer, and returns exact `tokensUsed` for the daily token progress bar.
+ * 3. Multi-turn Direct Chat with any chosen agent & model, also tracking exact token consumption.
  */
 class CustomAiClient {
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(55, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun analyzeImageAndAnswer(
-        bitmap: Bitmap,
-        ocrHintText: String,
-        senderName: String,
-        settings: AssistantSettings
-    ): Result<String> = withContext(Dispatchers.IO) {
+    /**
+     * Automatically detects whether a Base URL is Gemini or OpenAI-compatible, queries `/models`,
+     * filters chat/vision models, detects the user's subscription tier, and selects the best model for their plan!
+     */
+    suspend fun discoverModelsAndTier(
+        rawBaseUrl: String,
+        apiKeyOrToken: String,
+        protocolHint: AgentProtocol,
+        authMode: AuthMode = AuthMode.API_KEY
+    ): Result<DiscoveredAccountInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            if (settings.apiKey.isBlank()) {
-                throw IllegalStateException("الرجاء إدخال مفتاح الذكاء الاصطناعي (API Key) في إعدادات التطبيق أولاً.")
+            if (apiKeyOrToken.isBlank()) {
+                throw IllegalArgumentException("يرجى ربط الحساب أو إدخال المفتاح أولاً لجلب النماذج المتاحة.")
             }
 
-            val base64Jpeg = encodeBitmapToBase64(bitmap)
-            when (settings.aiProvider) {
-                AiProvider.GEMINI -> callGeminiVision(base64Jpeg, ocrHintText, senderName, settings)
-                AiProvider.OPENAI_COMPATIBLE -> callOpenAiCompatibleVision(base64Jpeg, ocrHintText, senderName, settings)
+            val cleanBase = normalizeBaseUrl(rawBaseUrl, protocolHint)
+            val isGemini = protocolHint == AgentProtocol.GEMINI ||
+                cleanBase.contains("generativelanguage.googleapis.com", ignoreCase = true)
+
+            if (isGemini) {
+                discoverGeminiModels(cleanBase, apiKeyOrToken.trim(), authMode)
+            } else {
+                discoverOpenAiCompatibleModels(cleanBase, apiKeyOrToken.trim())
             }
         }
     }
 
-    private fun callGeminiVision(
-        base64Jpeg: String,
-        ocrHintText: String,
-        senderName: String,
-        settings: AssistantSettings
-    ): String {
-        val baseUrl = settings.apiEndpoint.ifBlank {
-            "https://generativelanguage.googleapis.com/v1beta/models/${settings.modelName}:generateContent"
+    private fun discoverGeminiModels(
+        baseUrl: String,
+        credential: String,
+        authMode: AuthMode
+    ): DiscoveredAccountInfo {
+        val modelsRootUrl = when {
+            baseUrl.contains(":generateContent") -> baseUrl.substringBefore("/models/") + "/models"
+            baseUrl.endsWith("/models") -> baseUrl
+            else -> "$baseUrl/models"
         }
-        val urlWithKey = if (baseUrl.contains("key=")) baseUrl else "$baseUrl?key=${settings.apiKey}"
 
-        val userPrompt = buildString {
-            appendLine(settings.systemPrompt)
-            appendLine()
-            appendLine("المرسل في واتساب: $senderName")
-            if (ocrHintText.isNotBlank()) {
-                appendLine("نص أولي مستخرج عبر OCR المحلي (استعن بالصورة المرفقة لقراءة العربية والتفاصيل بدقة كاملة):")
-                appendLine(ocrHintText)
+        val url = if (authMode == AuthMode.GOOGLE_OAUTH) {
+            "$modelsRootUrl?pageSize=100"
+        } else {
+            "$modelsRootUrl?pageSize=100&key=$credential"
+        }
+
+        val reqBuilder = Request.Builder().url(url).get()
+        if (authMode == AuthMode.GOOGLE_OAUTH) {
+            reqBuilder.addHeader("Authorization", "Bearer $credential")
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("تعذر جلب نماذج Gemini (${resp.code}): ${body.take(180)}")
+            }
+
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("models") ?: JSONArray()
+            val discovered = mutableListOf<String>()
+
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                val rawName = item.optString("name", "").removePrefix("models/")
+                val methods = item.optJSONArray("supportedGenerationMethods")
+                val supportsGenerate = methods == null || (0 until methods.length()).any {
+                    methods.optString(it) == "generateContent"
+                }
+                if (rawName.isNotBlank() && supportsGenerate && !rawName.contains("embedding", ignoreCase = true)) {
+                    discovered.add(rawName)
+                }
+            }
+
+            if (discovered.isEmpty()) {
+                throw IllegalStateException("لم يتم العثور على نماذج توليد متاحة لهذا الحساب.")
+            }
+
+            val sorted = discovered.sortedBy { name ->
+                when {
+                    name.contains("2.5-pro") -> 0
+                    name.contains("2.5-flash") -> 1
+                    name.contains("2.0-flash") -> 2
+                    name.contains("1.5-pro") -> 3
+                    else -> 4
+                }
+            }
+
+            val hasAdvancedPro = sorted.any { it.contains("2.5-pro") || it.contains("ultra") || it.contains("exp") }
+            val tier = if (hasAdvancedPro) {
+                "Gemini Advanced / Pro Tier"
             } else {
-                appendLine("اقرأ النص أو السؤال الموجود داخل الصورة المرفقة بدقة (سواء بالعربية أو الإنجليزية) ثم أجب عليه مباشرة.")
+                "Gemini Standard Tier"
+            }
+            val recommended = sorted.firstOrNull { it.contains("2.5-flash") }
+                ?: sorted.firstOrNull { it.contains("2.5-pro") }
+                ?: sorted.first()
+
+            return DiscoveredAccountInfo(
+                models = sorted,
+                recommendedModel = recommended,
+                detectedTier = tier,
+                suggestedDailyTokenLimit = if (hasAdvancedPro) 2_000_000L else 1_000_000L
+            )
+        }
+    }
+
+    private fun discoverOpenAiCompatibleModels(
+        baseUrl: String,
+        apiKey: String
+    ): DiscoveredAccountInfo {
+        val modelsUrl = when {
+            baseUrl.endsWith("/chat/completions") -> baseUrl.removeSuffix("/chat/completions") + "/models"
+            baseUrl.endsWith("/models") -> baseUrl
+            else -> "$baseUrl/models"
+        }
+
+        val req = Request.Builder()
+            .url(modelsUrl)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .get()
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("تعذر جلب النماذج من الموقع (${resp.code}): ${body.take(180)}")
+            }
+
+            val root = JSONObject(body)
+            val dataArr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+            val models = mutableListOf<String>()
+            var dailyTokenLimitFromApi: Long? = null
+
+            for (i in 0 until dataArr.length()) {
+                val item = dataArr.optJSONObject(i)
+                val id = item?.optString("id")?.ifBlank { item.optString("name") }
+                    ?: dataArr.optString(i)
+                val lower = id.lowercase()
+                val excluded = lower.contains("whisper") ||
+                    lower.contains("tts") ||
+                    lower.contains("dall-e") ||
+                    lower.contains("embedding") ||
+                    lower.contains("moderation")
+                if (id.isNotBlank() && !excluded) {
+                    models.add(id)
+                }
+            }
+
+            // Optional OpenRouter / custom provider credit & limit inspection
+            if (baseUrl.contains("openrouter.ai", ignoreCase = true)) {
+                runCatching {
+                    val keyReq = Request.Builder()
+                        .url("https://openrouter.ai/api/v1/auth/key")
+                        .addHeader("Authorization", "Bearer $apiKey")
+                        .get()
+                        .build()
+                    httpClient.newCall(keyReq).execute().use { kr ->
+                        val kb = JSONObject(kr.body?.string().orEmpty()).optJSONObject("data")
+                        if (kb != null && !kb.isNull("limit")) {
+                            val dollarLimit = kb.optDouble("limit", 0.0)
+                            if (dollarLimit > 0) {
+                                dailyTokenLimitFromApi = (dollarLimit * 500_000).toLong()
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (models.isEmpty()) {
+                throw IllegalStateException("الاتصال ناجح ولكن القائمة لم تُرجع نماذج محادثة.")
+            }
+
+            val priorityOrder = listOf("gpt-4.1", "gpt-4o", "o3", "o4-mini", "claude-3.7", "gemini-2.5", "llama-3.3", "deepseek")
+            val sorted = models.distinct().sortedWith(
+                compareBy<String> { m ->
+                    val idx = priorityOrder.indexOfFirst { m.contains(it, ignoreCase = true) }
+                    if (idx == -1) 99 else idx
+                }.thenBy { it }
+            )
+
+            val hasFlagship = sorted.any {
+                it.contains("gpt-4o", true) || it.contains("gpt-4.1", true) || it.contains("o3", true) || it.contains("o1", true)
+            }
+            val detectedTier = when {
+                baseUrl.contains("openai.com", true) && hasFlagship -> "ChatGPT Plus / Pro Tier (Full GPT-4o & Reasoning)"
+                baseUrl.contains("openai.com", true) -> "OpenAI Standard Tier"
+                else -> "اشتراك مخصص نشط (${sorted.size} نموذج متاح)"
+            }
+
+            val recommended = sorted.firstOrNull { it.equals("gpt-4o", true) }
+                ?: sorted.firstOrNull { it.contains("gpt-4o-mini", true) }
+                ?: sorted.first()
+
+            return DiscoveredAccountInfo(
+                models = sorted,
+                recommendedModel = recommended,
+                detectedTier = detectedTier,
+                suggestedDailyTokenLimit = dailyTokenLimitFromApi ?: if (hasFlagship) 1_000_000L else 500_000L
+            )
+        }
+    }
+
+    /**
+     * Analyzes an incoming image using a specific [AiAgentProfile], returning:
+     * - Whether a question/problem exists in the image
+     * - The clean Question text
+     * - The exact Correct Answer
+     * - Exact token count consumed (from API `usageMetadata` / `usage` or fallback token estimator)
+     */
+    suspend fun analyzeImageForQa(
+        bitmap: Bitmap,
+        ocrHintText: String,
+        imageSourceLabel: String,
+        systemPrompt: String,
+        agent: AiAgentProfile
+    ): Result<StructuredImageQaResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!agent.isReady()) {
+                throw IllegalStateException("الوكيل (${agent.name}) غير مربوط بمفتاح أو حساب بعد.")
+            }
+
+            val base64Jpeg = encodeBitmapToBase64(bitmap)
+            val structuredInstruction = buildString {
+                appendLine(systemPrompt)
+                appendLine()
+                appendLine("مصدر الصورة: $imageSourceLabel")
+                if (ocrHintText.isNotBlank()) {
+                    appendLine("نص OCR المساعد المستخرج محلياً: $ocrHintText")
+                }
+                appendLine()
+                appendLine("المطلوب: افحص الصورة بدقة. إذا كانت تحتوي على سؤال أو عدة أسئلة أو مسألة أو اختيار من متعدد، استخرج نص السؤال بوضوح وأعطِ الإجابة الصحيحة الكاملة والدقيقة.")
+                appendLine("أجب بصيغة JSON فقط بدون أي علامات Markdown كالتالي:")
+                appendLine("""{"has_question": true, "question": "نص السؤال المستخرج من الصورة", "correct_answer": "الإجابة الصحيحة الواضحة"}""")
+                appendLine("""إذا لم تكن الصورة تحتوي على أي سؤال أو مسألة أو نص يُسأل عنه (مثلاً صورة شخصية عادية بلا نص)، أرجع فقط: {"has_question": false, "question": "", "correct_answer": ""}""")
+            }
+
+            val isGemini = agent.protocol == AgentProtocol.GEMINI ||
+                agent.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+
+            val (rawText, usedTokens) = if (isGemini) {
+                executeGeminiVisionCall(agent, structuredInstruction, base64Jpeg)
+            } else {
+                executeOpenAiVisionCall(agent, structuredInstruction, base64Jpeg)
+            }
+
+            parseStructuredQaResponse(rawText, ocrHintText, usedTokens)
+        }
+    }
+
+    /**
+     * Multi-turn Direct Chat with any selected [AiAgentProfile] and its chosen model!
+     */
+    suspend fun sendChatMessage(
+        agent: AiAgentProfile,
+        history: List<ChatMessageItem>,
+        userMessage: String,
+        systemPrompt: String
+    ): Result<ChatCompletionResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!agent.isReady()) {
+                throw IllegalStateException("يرجى ربط حساب أو مفتاح الوكيل (${agent.name}) من تبويب الوكلاء أولاً.")
+            }
+
+            val isGemini = agent.protocol == AgentProtocol.GEMINI ||
+                agent.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+
+            if (isGemini) {
+                executeGeminiChat(agent, history, userMessage, systemPrompt)
+            } else {
+                executeOpenAiChat(agent, history, userMessage, systemPrompt)
             }
         }
+    }
 
-        val partsArray = JSONArray()
-            .put(JSONObject().put("text", userPrompt))
+    private fun executeGeminiVisionCall(
+        agent: AiAgentProfile,
+        prompt: String,
+        base64Jpeg: String
+    ): Pair<String, Int> {
+        val model = agent.selectedModel.ifBlank { "gemini-2.5-flash" }.removePrefix("models/")
+        val base = normalizeBaseUrl(agent.baseUrl, AgentProtocol.GEMINI)
+        val endpoint = when {
+            base.contains(":generateContent") -> base
+            base.endsWith("/models") -> "$base/$model:generateContent"
+            else -> "$base/models/$model:generateContent"
+        }
+
+        val finalUrl = if (agent.authMode == AuthMode.GOOGLE_OAUTH || endpoint.contains("key=")) {
+            endpoint
+        } else {
+            "$endpoint?key=${agent.apiKeyOrToken}"
+        }
+
+        val parts = JSONArray()
+            .put(JSONObject().put("text", prompt))
             .put(
                 JSONObject().put(
                     "inline_data",
@@ -83,115 +356,288 @@ class CustomAiClient {
             )
 
         val payload = JSONObject()
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().put("parts", partsArray)
-                )
-            )
+            .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
             .put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.2)
-                    .put("maxOutputTokens", 700)
+                    .put("temperature", 0.15)
+                    .put("maxOutputTokens", 900)
             )
 
-        val request = Request.Builder()
-            .url(urlWithKey)
+        val reqBuilder = Request.Builder()
+            .url(finalUrl)
             .post(payload.toString().toRequestBody(jsonMediaType))
-            .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            val bodyStr = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IllegalStateException("خطأ من خادم الذكاء الاصطناعي (${response.code}): ${bodyStr.take(200)}")
+        if (agent.authMode == AuthMode.GOOGLE_OAUTH) {
+            reqBuilder.addHeader("Authorization", "Bearer ${agent.apiKeyOrToken}")
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("${agent.name} (${resp.code}): ${bodyStr.take(180)}")
             }
             val root = JSONObject(bodyStr)
-            val candidates = root.optJSONArray("candidates")
-            val firstCandidate = candidates?.optJSONObject(0)
-            val parts = firstCandidate?.optJSONObject("content")?.optJSONArray("parts")
-            val answer = parts?.optJSONObject(0)?.optString("text")?.trim()
-            if (answer.isNullOrBlank()) {
-                throw IllegalStateException("لم يتمكن النموذج من استخراج إجابة من الصورة.")
-            }
-            return answer
+            val text = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?.optJSONObject(0)
+                ?.optString("text")
+                ?.trim()
+                .orEmpty()
+
+            val totalTokens = root.optJSONObject("usageMetadata")?.optInt("totalTokenCount", 0)
+                ?.takeIf { it > 0 }
+                ?: estimateTokens(prompt + text) + 258
+
+            return text to totalTokens
         }
     }
 
-    private fun callOpenAiCompatibleVision(
-        base64Jpeg: String,
-        ocrHintText: String,
-        senderName: String,
-        settings: AssistantSettings
-    ): String {
-        val endpoint = settings.apiEndpoint.ifBlank {
-            "https://api.openai.com/v1/chat/completions"
-        }
+    private fun executeOpenAiVisionCall(
+        agent: AiAgentProfile,
+        prompt: String,
+        base64Jpeg: String
+    ): Pair<String, Int> {
+        val base = normalizeBaseUrl(agent.baseUrl, AgentProtocol.OPENAI_COMPATIBLE)
+        val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
 
-        val userText = buildString {
-            appendLine("صورة واردة من واتساب (المرسل: $senderName).")
-            if (ocrHintText.isNotBlank()) {
-                appendLine("نص OCR المساعد: $ocrHintText")
-            }
-            appendLine("اقرأ السؤال في الصورة وأعطِ الإجابة المباشرة.")
-        }
-
-        val contentArray = JSONArray()
-            .put(
-                JSONObject()
-                    .put("type", "text")
-                    .put("text", userText)
-            )
+        val contentArr = JSONArray()
+            .put(JSONObject().put("type", "text").put("text", prompt))
             .put(
                 JSONObject()
                     .put("type", "image_url")
-                    .put(
-                        "image_url",
-                        JSONObject().put("url", "data:image/jpeg;base64,$base64Jpeg")
-                    )
+                    .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$base64Jpeg"))
             )
 
         val messages = JSONArray()
-            .put(
-                JSONObject()
-                    .put("role", "system")
-                    .put("content", settings.systemPrompt)
-            )
-            .put(
-                JSONObject()
-                    .put("role", "user")
-                    .put("content", contentArray)
-            )
+            .put(JSONObject().put("role", "user").put("content", contentArr))
 
         val payload = JSONObject()
-            .put("model", settings.modelName.ifBlank { "gpt-4o-mini" })
+            .put("model", agent.selectedModel.ifBlank { "gpt-4o-mini" })
             .put("messages", messages)
-            .put("temperature", 0.2)
+            .put("temperature", 0.15)
 
-        val request = Request.Builder()
+        val req = Request.Builder()
             .url(endpoint)
-            .addHeader("Authorization", "Bearer ${settings.apiKey}")
+            .addHeader("Authorization", "Bearer ${agent.apiKeyOrToken}")
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
-            val bodyStr = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                throw IllegalStateException("خطأ من خادم AI المخصص (${response.code}): ${bodyStr.take(200)}")
+        httpClient.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("${agent.name} (${resp.code}): ${bodyStr.take(180)}")
             }
             val root = JSONObject(bodyStr)
-            val answer = root.optJSONArray("choices")
+            val text = root.optJSONArray("choices")
                 ?.optJSONObject(0)
                 ?.optJSONObject("message")
                 ?.optString("content")
                 ?.trim()
+                .orEmpty()
 
-            if (answer.isNullOrBlank()) {
-                throw IllegalStateException("رد فارغ من خادم الذكاء الاصطناعي.")
-            }
-            return answer
+            val totalTokens = root.optJSONObject("usage")?.optInt("total_tokens", 0)
+                ?.takeIf { it > 0 }
+                ?: estimateTokens(prompt + text) + 255
+
+            return text to totalTokens
         }
     }
+
+    private fun executeGeminiChat(
+        agent: AiAgentProfile,
+        history: List<ChatMessageItem>,
+        userMessage: String,
+        systemPrompt: String
+    ): ChatCompletionResult {
+        val model = agent.selectedModel.ifBlank { "gemini-2.5-flash" }.removePrefix("models/")
+        val base = normalizeBaseUrl(agent.baseUrl, AgentProtocol.GEMINI)
+        val endpoint = when {
+            base.contains(":generateContent") -> base
+            base.endsWith("/models") -> "$base/$model:generateContent"
+            else -> "$base/models/$model:generateContent"
+        }
+        val finalUrl = if (agent.authMode == AuthMode.GOOGLE_OAUTH || endpoint.contains("key=")) {
+            endpoint
+        } else {
+            "$endpoint?key=${agent.apiKeyOrToken}"
+        }
+
+        val contents = JSONArray()
+        history.takeLast(14).forEach { msg ->
+            contents.put(
+                JSONObject()
+                    .put("role", if (msg.isUser) "user" else "model")
+                    .put("parts", JSONArray().put(JSONObject().put("text", msg.content)))
+            )
+        }
+        contents.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+        )
+
+        val payload = JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+            )
+            .put("contents", contents)
+
+        val reqBuilder = Request.Builder()
+            .url(finalUrl)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+
+        if (agent.authMode == AuthMode.GOOGLE_OAUTH) {
+            reqBuilder.addHeader("Authorization", "Bearer ${agent.apiKeyOrToken}")
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("${agent.name} (${resp.code}): ${bodyStr.take(180)}")
+            }
+            val root = JSONObject(bodyStr)
+            val reply = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?.optJSONObject(0)
+                ?.optString("text")
+                ?.trim()
+                .orEmpty()
+
+            if (reply.isBlank()) throw IllegalStateException("لم يرجع النموذج رداً.")
+            val tokens = root.optJSONObject("usageMetadata")?.optInt("totalTokenCount", 0)
+                ?.takeIf { it > 0 }
+                ?: estimateTokens(userMessage + reply)
+
+            return ChatCompletionResult(replyText = reply, tokensUsed = tokens)
+        }
+    }
+
+    private fun executeOpenAiChat(
+        agent: AiAgentProfile,
+        history: List<ChatMessageItem>,
+        userMessage: String,
+        systemPrompt: String
+    ): ChatCompletionResult {
+        val base = normalizeBaseUrl(agent.baseUrl, AgentProtocol.OPENAI_COMPATIBLE)
+        val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+
+        val messages = JSONArray()
+        if (systemPrompt.isNotBlank()) {
+            messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
+        }
+        history.takeLast(14).forEach { msg ->
+            messages.put(
+                JSONObject()
+                    .put("role", if (msg.isUser) "user" else "assistant")
+                    .put("content", msg.content)
+            )
+        }
+        messages.put(JSONObject().put("role", "user").put("content", userMessage))
+
+        val payload = JSONObject()
+            .put("model", agent.selectedModel.ifBlank { "gpt-4o-mini" })
+            .put("messages", messages)
+
+        val req = Request.Builder()
+            .url(endpoint)
+            .addHeader("Authorization", "Bearer ${agent.apiKeyOrToken}")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("${agent.name} (${resp.code}): ${bodyStr.take(180)}")
+            }
+            val root = JSONObject(bodyStr)
+            val reply = root.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?.optString("content")
+                ?.trim()
+                .orEmpty()
+
+            if (reply.isBlank()) throw IllegalStateException("رد فارغ من الخادم.")
+            val tokens = root.optJSONObject("usage")?.optInt("total_tokens", 0)
+                ?.takeIf { it > 0 }
+                ?: estimateTokens(userMessage + reply)
+
+            return ChatCompletionResult(replyText = reply, tokensUsed = tokens)
+        }
+    }
+
+    private fun parseStructuredQaResponse(
+        rawText: String,
+        ocrFallback: String,
+        tokensUsed: Int
+    ): StructuredImageQaResult {
+        val cleaned = rawText
+            .removePrefix("```json")
+            .removePrefix("```JSON")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        val jsonStart = cleaned.indexOf('{')
+        val jsonEnd = cleaned.lastIndexOf('}')
+        if (jsonStart >= 0 && jsonEnd > jsonStart) {
+            val jsonCandidate = cleaned.substring(jsonStart, jsonEnd + 1)
+            runCatching {
+                val obj = JSONObject(jsonCandidate)
+                val hasQ = obj.optBoolean("has_question", true)
+                val q = obj.optString("question", "").trim()
+                val ans = obj.optString("correct_answer", "").trim()
+                if (!hasQ && ans.isBlank()) {
+                    return StructuredImageQaResult(
+                        isQuestionFound = false,
+                        extractedQuestion = "",
+                        correctAnswer = "",
+                        tokensUsed = tokensUsed
+                    )
+                }
+                return StructuredImageQaResult(
+                    isQuestionFound = true,
+                    extractedQuestion = q.ifBlank { ocrFallback.ifBlank { "سؤال مستخرج من الصورة" } },
+                    correctAnswer = ans.ifBlank { cleaned },
+                    tokensUsed = tokensUsed
+                )
+            }
+        }
+
+        return StructuredImageQaResult(
+            isQuestionFound = cleaned.isNotBlank(),
+            extractedQuestion = ocrFallback.ifBlank { "سؤال مصور" },
+            correctAnswer = cleaned,
+            tokensUsed = tokensUsed
+        )
+    }
+
+    private fun normalizeBaseUrl(rawUrl: String, hint: AgentProtocol): String {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (trimmed.isBlank()) {
+            return if (hint == AgentProtocol.GEMINI) {
+                "https://generativelanguage.googleapis.com/v1beta"
+            } else {
+                "https://api.openai.com/v1"
+            }
+        }
+        return when {
+            trimmed.equals("https://api.openai.com", true) -> "https://api.openai.com/v1"
+            trimmed.equals("https://openrouter.ai/api", true) -> "https://openrouter.ai/api/v1"
+            trimmed.equals("https://api.groq.com/openai", true) -> "https://api.groq.com/openai/v1"
+            trimmed.equals("https://api.deepseek.com", true) -> "https://api.deepseek.com/v1"
+            else -> trimmed
+        }
+    }
+
+    private fun estimateTokens(text: String): Int =
+        (text.length / 3).coerceAtLeast(15)
 
     private fun encodeBitmapToBase64(original: Bitmap): String {
         val maxDim = 1280
