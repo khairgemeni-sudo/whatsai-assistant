@@ -85,11 +85,12 @@ object ImageQuestionPipeline {
         val extractedText = ocrExtractor.extractText(bitmap)
         val vaultDb = QaVaultDatabase.getInstance(context)
 
-        // Run all selected agents concurrently (e.g. Gemini + OpenAI + Custom Agent)
+        // Run all selected agents concurrently (e.g. Gemini Pro + ChatGPT Plus + Custom Agent)
         val agentOutcomes = coroutineScope {
             activeAgents.map { agent ->
                 async {
                     agent to aiClient.analyzeImageForQa(
+                        context = context,
                         bitmap = bitmap,
                         ocrHintText = extractedText,
                         imageSourceLabel = senderName,

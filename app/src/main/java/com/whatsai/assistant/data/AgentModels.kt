@@ -19,17 +19,17 @@ enum class AgentProtocol {
 }
 
 enum class AuthMode {
-    API_KEY,
+    WEB_SUBSCRIPTION, // Direct Gemini Pro / ChatGPT Plus consumer web account (ZERO API keys, ZERO extra cost!)
+    API_KEY,          // Optional API key mode for external sites (OpenRouter, Groq, DeepSeek, etc.)
     GOOGLE_OAUTH
 }
 
 /**
- * Represents an individual AI Agent / Provider profile (e.g., Google Gemini Account, ChatGPT / OpenAI,
- * OpenRouter, Groq, DeepSeek, Together, or any custom URL + Key).
- * Each agent maintains:
- * - Its own base URL, auth token/key, subscription tier badge, and auto-fetched models list
- * - Its own daily token usage counter & daily token limit ceiling (السقف اليومي للتوكن)
- * - Its own active selection flag so the user can pick 1 agent, 2 agents together (Gemini + OpenAI), or any custom agent!
+ * Represents an individual AI Agent / Provider profile:
+ * - Built-in Gemini Pro & ChatGPT Plus default to [AuthMode.WEB_SUBSCRIPTION] so the user signs into
+ *   `gemini.google.com` and `chatgpt.com` directly using their existing paid consumer subscription
+ *   with ZERO API keys and ZERO extra pay-as-you-go charges!
+ * - Custom sites (OpenRouter, Groq, DeepSeek, etc.) can still use [AuthMode.API_KEY] with auto model discovery.
  */
 data class AiAgentProfile(
     val id: String = UUID.randomUUID().toString(),
@@ -40,6 +40,7 @@ data class AiAgentProfile(
     val subscriptionTier: String = "قياسي",
     val baseUrl: String,
     val apiKeyOrToken: String = "",
+    val webSessionConnected: Boolean = false,
     val selectedModel: String,
     val availableModels: List<String> = emptyList(),
     val isActiveForImages: Boolean = true,
@@ -62,7 +63,10 @@ data class AiAgentProfile(
         return (clean.tokensUsedToday.toFloat() / clean.dailyTokenLimit.toFloat()).coerceIn(0f, 1f)
     }
 
-    fun isReady(): Boolean = apiKeyOrToken.isNotBlank()
+    fun isReady(): Boolean = when (authMode) {
+        AuthMode.WEB_SUBSCRIPTION -> webSessionConnected
+        AuthMode.API_KEY, AuthMode.GOOGLE_OAUTH -> apiKeyOrToken.isNotBlank()
+    }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -73,6 +77,7 @@ data class AiAgentProfile(
         put("subscriptionTier", subscriptionTier)
         put("baseUrl", baseUrl)
         put("apiKeyOrToken", apiKeyOrToken)
+        put("webSessionConnected", webSessionConnected)
         put("selectedModel", selectedModel)
         put("availableModels", JSONArray(availableModels))
         put("isActiveForImages", isActiveForImages)
@@ -93,19 +98,26 @@ data class AiAgentProfile(
                     if (m.isNotEmpty()) add(m)
                 }
             }
+            val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+            val defaultMode = if (id == "builtin_gemini" || id == "builtin_openai") {
+                AuthMode.WEB_SUBSCRIPTION
+            } else {
+                AuthMode.API_KEY
+            }
             return AiAgentProfile(
-                id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                id = id,
                 name = obj.optString("name", "وكيل ذكي"),
                 protocol = runCatching {
                     AgentProtocol.valueOf(obj.optString("protocol", AgentProtocol.OPENAI_COMPATIBLE.name))
                 }.getOrDefault(AgentProtocol.OPENAI_COMPATIBLE),
                 authMode = runCatching {
-                    AuthMode.valueOf(obj.optString("authMode", AuthMode.API_KEY.name))
-                }.getOrDefault(AuthMode.API_KEY),
+                    AuthMode.valueOf(obj.optString("authMode", defaultMode.name))
+                }.getOrDefault(defaultMode),
                 accountEmail = obj.optString("accountEmail", ""),
-                subscriptionTier = obj.optString("subscriptionTier", "قياسي"),
+                subscriptionTier = obj.optString("subscriptionTier", "اشتراك مباشر بدون مفاتيح"),
                 baseUrl = obj.optString("baseUrl", "https://api.openai.com/v1"),
                 apiKeyOrToken = obj.optString("apiKeyOrToken", ""),
+                webSessionConnected = obj.optBoolean("webSessionConnected", false),
                 selectedModel = obj.optString("selectedModel", ""),
                 availableModels = models,
                 isActiveForImages = obj.optBoolean("isActiveForImages", true),
@@ -118,35 +130,35 @@ data class AiAgentProfile(
         fun defaultBuiltInAgents(): List<AiAgentProfile> = listOf(
             AiAgentProfile(
                 id = "builtin_gemini",
-                name = "Google Gemini",
+                name = "Google Gemini Pro (اشتراكك المباشر)",
                 protocol = AgentProtocol.GEMINI,
-                authMode = AuthMode.API_KEY,
-                subscriptionTier = "Gemini Free / Advanced",
-                baseUrl = "https://generativelanguage.googleapis.com/v1beta",
-                selectedModel = "gemini-2.5-flash",
+                authMode = AuthMode.WEB_SUBSCRIPTION,
+                subscriptionTier = "اشتراك Gemini Pro المباشر (0$ رسوم API)",
+                baseUrl = "https://gemini.google.com/app",
+                selectedModel = "Gemini 2.5 Pro",
                 availableModels = listOf(
-                    "gemini-2.5-pro",
-                    "gemini-2.5-flash",
-                    "gemini-2.0-flash"
+                    "Gemini 2.5 Pro",
+                    "Gemini 2.5 Flash",
+                    "Gemini Deep Research"
                 ),
                 isActiveForImages = true,
-                dailyTokenLimit = 1_000_000L
+                dailyTokenLimit = 2_000_000L
             ),
             AiAgentProfile(
                 id = "builtin_openai",
-                name = "ChatGPT / OpenAI",
+                name = "ChatGPT Plus (اشتراكك المباشر)",
                 protocol = AgentProtocol.OPENAI_COMPATIBLE,
-                authMode = AuthMode.API_KEY,
-                subscriptionTier = "ChatGPT Plus / API Tier",
-                baseUrl = "https://api.openai.com/v1",
-                selectedModel = "gpt-4o-mini",
+                authMode = AuthMode.WEB_SUBSCRIPTION,
+                subscriptionTier = "اشتراك ChatGPT Plus المباشر (0$ رسوم API)",
+                baseUrl = "https://chatgpt.com/",
+                selectedModel = "GPT-4o (Plus)",
                 availableModels = listOf(
-                    "gpt-4o",
-                    "gpt-4o-mini",
-                    "o3-mini"
+                    "GPT-4o (Plus)",
+                    "o3 / o4-mini (Plus)",
+                    "GPT-4.5 (Plus)"
                 ),
                 isActiveForImages = false,
-                dailyTokenLimit = 500_000L
+                dailyTokenLimit = 1_500_000L
             )
         )
     }

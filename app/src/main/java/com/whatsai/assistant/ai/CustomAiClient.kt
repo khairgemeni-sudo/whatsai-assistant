@@ -1,11 +1,13 @@
 package com.whatsai.assistant.ai
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Base64
 import com.whatsai.assistant.data.AgentProtocol
 import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AuthMode
 import com.whatsai.assistant.data.ChatMessageItem
+import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -254,13 +256,13 @@ class CustomAiClient {
     }
 
     /**
-     * Analyzes an incoming image using a specific [AiAgentProfile], returning:
-     * - Whether a question/problem exists in the image
-     * - The clean Question text
-     * - The exact Correct Answer
-     * - Exact token count consumed (from API `usageMetadata` / `usage` or fallback token estimator)
+     * Analyzes an incoming image using a specific [AiAgentProfile]:
+     * - When `agent.authMode == AuthMode.WEB_SUBSCRIPTION`, runs directly through your logged-in
+     *   Gemini Pro (`gemini.google.com`) or ChatGPT Plus (`chatgpt.com`) web subscription with ZERO API keys and ZERO extra cost!
+     * - When `agent.authMode == AuthMode.API_KEY`, calls the custom external provider endpoint.
      */
     suspend fun analyzeImageForQa(
+        context: Context,
         bitmap: Bitmap,
         ocrHintText: String,
         imageSourceLabel: String,
@@ -269,31 +271,42 @@ class CustomAiClient {
     ): Result<StructuredImageQaResult> = withContext(Dispatchers.IO) {
         runCatching {
             if (!agent.isReady()) {
-                throw IllegalStateException("الوكيل (${agent.name}) غير مربوط بمفتاح أو حساب بعد.")
+                throw IllegalStateException("يرجى تسجيل الدخول لاشتراكك في (${agent.name}) من تبويب الوكلاء أولاً.")
             }
 
-            val base64Jpeg = encodeBitmapToBase64(bitmap)
             val structuredInstruction = buildString {
                 appendLine(systemPrompt)
                 appendLine()
                 appendLine("مصدر الصورة: $imageSourceLabel")
                 if (ocrHintText.isNotBlank()) {
-                    appendLine("نص OCR المساعد المستخرج محلياً: $ocrHintText")
+                    appendLine("نص OCR المستخرج من الصورة: $ocrHintText")
                 }
                 appendLine()
-                appendLine("المطلوب: افحص الصورة بدقة. إذا كانت تحتوي على سؤال أو عدة أسئلة أو مسألة أو اختيار من متعدد، استخرج نص السؤال بوضوح وأعطِ الإجابة الصحيحة الكاملة والدقيقة.")
-                appendLine("أجب بصيغة JSON فقط بدون أي علامات Markdown كالتالي:")
-                appendLine("""{"has_question": true, "question": "نص السؤال المستخرج من الصورة", "correct_answer": "الإجابة الصحيحة الواضحة"}""")
-                appendLine("""إذا لم تكن الصورة تحتوي على أي سؤال أو مسألة أو نص يُسأل عنه (مثلاً صورة شخصية عادية بلا نص)، أرجع فقط: {"has_question": false, "question": "", "correct_answer": ""}""")
+                appendLine("المطلوب: افحص الصورة بدقة. إذا كانت تحتوي على سؤال أو مسألة أو اختيار من متعدد، استخرج نص السؤال وأعطِ الإجابة الصحيحة الدقيقة.")
+                appendLine("أجب بصيغة JSON فقط بدون شرح خارجي كالتالي:")
+                appendLine("""{"has_question": true, "question": "نص السؤال", "correct_answer": "الإجابة الصحيحة"}""")
+                appendLine("""وإذا لم تحتوِ الصورة على سؤال أرجع: {"has_question": false, "question": "", "correct_answer": ""}""")
             }
 
             val isGemini = agent.protocol == AgentProtocol.GEMINI ||
+                agent.baseUrl.contains("gemini.google.com", ignoreCase = true) ||
                 agent.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
 
-            val (rawText, usedTokens) = if (isGemini) {
-                executeGeminiVisionCall(agent, structuredInstruction, base64Jpeg)
+            val (rawText, usedTokens) = if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                val webAnswer = DirectSubscriptionWebEngine.askDirectWebSubscription(
+                    context = context,
+                    isGemini = isGemini,
+                    promptText = structuredInstruction,
+                    bitmap = bitmap
+                ).getOrThrow()
+                webAnswer to (estimateTokens(structuredInstruction + webAnswer) + 250)
             } else {
-                executeOpenAiVisionCall(agent, structuredInstruction, base64Jpeg)
+                val base64Jpeg = encodeBitmapToBase64(bitmap)
+                if (isGemini) {
+                    executeGeminiVisionCall(agent, structuredInstruction, base64Jpeg)
+                } else {
+                    executeOpenAiVisionCall(agent, structuredInstruction, base64Jpeg)
+                }
             }
 
             parseStructuredQaResponse(rawText, ocrHintText, usedTokens)
@@ -301,9 +314,10 @@ class CustomAiClient {
     }
 
     /**
-     * Multi-turn Direct Chat with any selected [AiAgentProfile] and its chosen model!
+     * Multi-turn Direct Chat with any selected [AiAgentProfile] (supports zero-cost WEB_SUBSCRIPTION & custom API providers)!
      */
     suspend fun sendChatMessage(
+        context: Context,
         agent: AiAgentProfile,
         history: List<ChatMessageItem>,
         userMessage: String,
@@ -311,13 +325,25 @@ class CustomAiClient {
     ): Result<ChatCompletionResult> = withContext(Dispatchers.IO) {
         runCatching {
             if (!agent.isReady()) {
-                throw IllegalStateException("يرجى ربط حساب أو مفتاح الوكيل (${agent.name}) من تبويب الوكلاء أولاً.")
+                throw IllegalStateException("يرجى تسجيل الدخول لاشتراكك في (${agent.name}) من تبويب الوكلاء أولاً.")
             }
 
             val isGemini = agent.protocol == AgentProtocol.GEMINI ||
+                agent.baseUrl.contains("gemini.google.com", ignoreCase = true) ||
                 agent.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
 
-            if (isGemini) {
+            if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                val reply = DirectSubscriptionWebEngine.askDirectWebSubscription(
+                    context = context,
+                    isGemini = isGemini,
+                    promptText = userMessage,
+                    bitmap = null
+                ).getOrThrow()
+                ChatCompletionResult(
+                    replyText = reply,
+                    tokensUsed = estimateTokens(userMessage + reply)
+                )
+            } else if (isGemini) {
                 executeGeminiChat(agent, history, userMessage, systemPrompt)
             } else {
                 executeOpenAiChat(agent, history, userMessage, systemPrompt)

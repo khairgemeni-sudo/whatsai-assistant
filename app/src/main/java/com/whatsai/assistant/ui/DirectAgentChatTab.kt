@@ -254,6 +254,7 @@ fun DirectAgentChatTab(
                         vaultDb.insertChatMessage(userItem)
 
                         val res = aiClient.sendChatMessage(
+                            context = context,
                             agent = selectedAgent,
                             history = agentMessages,
                             userMessage = promptText,

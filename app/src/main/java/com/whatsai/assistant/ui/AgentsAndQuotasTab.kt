@@ -1,10 +1,6 @@
 package com.whatsai.assistant.ui
 
-import android.accounts.AccountManager
-import android.app.Activity
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,11 +21,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.automirrored.filled.Login
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -48,11 +45,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -63,14 +62,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.whatsai.assistant.ai.CustomAiClient
-import com.whatsai.assistant.auth.AccountAuthHelper
-import com.whatsai.assistant.auth.GoogleTokenResult
-import com.whatsai.assistant.auth.InAppAccountLoginDialog
+import com.whatsai.assistant.auth.DirectWebSubscriptionLoginDialog
 import com.whatsai.assistant.data.AgentProtocol
 import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AssistantPreferences
 import com.whatsai.assistant.data.AssistantSettings
 import com.whatsai.assistant.data.AuthMode
+import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
@@ -84,195 +82,85 @@ fun AgentsAndQuotasTab(
     val scope = rememberCoroutineScope()
     val aiClient = remember { CustomAiClient() }
 
-    var isFetchingGoogleOAuth by remember { mutableStateOf(false) }
     var showAddProviderForm by remember { mutableStateOf(false) }
-    var selectedGoogleEmail by remember { mutableStateOf("") }
-    var showGeminiInAppLogin by remember { mutableStateOf(false) }
-    var showChatGptInAppLogin by remember { mutableStateOf(false) }
+    var showGeminiDirectLogin by remember { mutableStateOf(false) }
+    var showChatGptDirectLogin by remember { mutableStateOf(false) }
 
-    suspend fun applyGeminiOAuthToken(email: String, oauthToken: String) {
-        val geminiBase = settings.agents.firstOrNull { it.id == "builtin_gemini" }
-            ?: AiAgentProfile.defaultBuiltInAgents().first()
-
-        val discovery = aiClient.discoverModelsAndTier(
-            rawBaseUrl = geminiBase.baseUrl,
-            apiKeyOrToken = oauthToken,
-            protocolHint = AgentProtocol.GEMINI,
-            authMode = AuthMode.GOOGLE_OAUTH
-        )
-
-        discovery.fold(
-            onSuccess = { info ->
-                val updated = geminiBase.copy(
-                    authMode = AuthMode.GOOGLE_OAUTH,
-                    accountEmail = email,
-                    apiKeyOrToken = oauthToken,
-                    availableModels = info.models,
-                    selectedModel = info.recommendedModel,
-                    subscriptionTier = "${info.detectedTier} ($email)",
-                    dailyTokenLimit = info.suggestedDailyTokenLimit ?: geminiBase.dailyTokenLimit,
-                    isActiveForImages = true
-                )
-                prefs.upsertAgent(updated)
-                Toast.makeText(
-                    context,
-                    "✅ تم تسجيل الدخول بحساب ($email) وجلب ${info.models.size} نموذج حسب اشتراكك!",
-                    Toast.LENGTH_LONG
-                ).show()
-            },
-            onFailure = {
-                // Google account selected successfully, open built-in Gemini login sheet pre-routed to this email
-                selectedGoogleEmail = email
-                showGeminiInAppLogin = true
-            }
-        )
-    }
-
-    // 2. OAuth Consent Recovery Launcher (when Android asks user to click "Allow" for their Google account)
-    val googleConsentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        val email = selectedGoogleEmail
-        if (res.resultCode == Activity.RESULT_OK && email.isNotBlank()) {
-            isFetchingGoogleOAuth = true
-            scope.launch {
-                when (val retry = AccountAuthHelper.requestGoogleGeminiToken(context, email)) {
-                    is GoogleTokenResult.Success -> applyGeminiOAuthToken(email, retry.accessToken)
-                    else -> showGeminiInAppLogin = true
+    // Auto-sync cookie detection on open so if user already logged into Gemini Pro or ChatGPT Plus,
+    // it stays marked connected automatically!
+    LaunchedEffect(settings.agents.size) {
+        settings.agents.forEach { agent ->
+            if (agent.id == "builtin_gemini" && agent.authMode == AuthMode.WEB_SUBSCRIPTION && !agent.webSessionConnected) {
+                if (DirectSubscriptionWebEngine.hasActiveCookies(isGemini = true)) {
+                    prefs.upsertAgent(agent.copy(webSessionConnected = true))
                 }
-                isFetchingGoogleOAuth = false
-            }
-        } else if (email.isNotBlank()) {
-            showGeminiInAppLogin = true
-        }
-    }
-
-    // 1. SHA-1-Free Native Android Google Account Picker Launcher (NEVER exits silently!)
-    val nativeAccountPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val email = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty()
-            if (email.isNotBlank()) {
-                selectedGoogleEmail = email
-                isFetchingGoogleOAuth = true
-                scope.launch {
-                    when (val tokenRes = AccountAuthHelper.requestGoogleGeminiToken(context, email)) {
-                        is GoogleTokenResult.Success -> {
-                            applyGeminiOAuthToken(email, tokenRes.accessToken)
-                        }
-                        is GoogleTokenResult.NeedsUserConsent -> {
-                            googleConsentLauncher.launch(tokenRes.consentIntent)
-                        }
-                        is GoogleTokenResult.FallbackToPortal -> {
-                            // Seamlessly open in-app login window pre-selected with user's chosen email!
-                            showGeminiInAppLogin = true
-                        }
-                    }
-                    isFetchingGoogleOAuth = false
+            } else if (agent.id == "builtin_openai" && agent.authMode == AuthMode.WEB_SUBSCRIPTION && !agent.webSessionConnected) {
+                if (DirectSubscriptionWebEngine.hasActiveCookies(isGemini = false)) {
+                    prefs.upsertAgent(agent.copy(webSessionConnected = true))
                 }
             }
         }
     }
 
-    // Built-in In-App Login Dialog for Google Gemini (auto-captures key & discovers models)
-    if (showGeminiInAppLogin) {
-        InAppAccountLoginDialog(
-            title = "تسجيل دخول حساب Google Gemini",
-            portalUrl = AccountAuthHelper.GEMINI_ACCOUNT_KEY_PORTAL,
-            selectedEmailHint = selectedGoogleEmail,
+    // 1. Direct Zero-Cost Gemini Pro Subscription Login Window (`gemini.google.com`)
+    if (showGeminiDirectLogin) {
+        DirectWebSubscriptionLoginDialog(
             isGemini = true,
-            onCredentialCaptured = { capturedKey ->
-                showGeminiInAppLogin = false
-                isFetchingGoogleOAuth = true
+            onConnected = { tier, models ->
+                showGeminiDirectLogin = false
                 scope.launch {
-                    val geminiBase = settings.agents.firstOrNull { it.id == "builtin_gemini" }
+                    val base = settings.agents.firstOrNull { it.id == "builtin_gemini" }
                         ?: AiAgentProfile.defaultBuiltInAgents().first()
-                    val disc = aiClient.discoverModelsAndTier(
-                        rawBaseUrl = geminiBase.baseUrl,
-                        apiKeyOrToken = capturedKey,
-                        protocolHint = AgentProtocol.GEMINI,
-                        authMode = AuthMode.API_KEY
+                    prefs.upsertAgent(
+                        base.copy(
+                            authMode = AuthMode.WEB_SUBSCRIPTION,
+                            webSessionConnected = true,
+                            baseUrl = DirectSubscriptionWebEngine.GEMINI_WEB_URL,
+                            subscriptionTier = tier,
+                            availableModels = models,
+                            selectedModel = models.firstOrNull() ?: "Gemini 2.5 Pro",
+                            isActiveForImages = true
+                        )
                     )
-                    val updated = disc.fold(
-                        onSuccess = { info ->
-                            geminiBase.copy(
-                                authMode = AuthMode.API_KEY,
-                                accountEmail = selectedGoogleEmail,
-                                apiKeyOrToken = capturedKey,
-                                availableModels = info.models,
-                                selectedModel = info.recommendedModel,
-                                subscriptionTier = info.detectedTier,
-                                dailyTokenLimit = info.suggestedDailyTokenLimit ?: geminiBase.dailyTokenLimit,
-                                isActiveForImages = true
-                            )
-                        },
-                        onFailure = {
-                            geminiBase.copy(
-                                authMode = AuthMode.API_KEY,
-                                accountEmail = selectedGoogleEmail,
-                                apiKeyOrToken = capturedKey,
-                                isActiveForImages = true
-                            )
-                        }
-                    )
-                    prefs.upsertAgent(updated)
-                    isFetchingGoogleOAuth = false
                     Toast.makeText(
                         context,
-                        "✅ تم ربط حساب Google Gemini وتفعيل النموذج (${updated.selectedModel}) تلقائياً!",
+                        "✅ تم تفعيل اشتراكك المباشر في Gemini Pro بدون أي مفاتيح أو رسوم إضافية!",
                         Toast.LENGTH_LONG
                     ).show()
                 }
             },
-            onDismiss = { showGeminiInAppLogin = false }
+            onDismiss = { showGeminiDirectLogin = false }
         )
     }
 
-    // Built-in In-App Login Dialog for ChatGPT / OpenAI (auto-captures key & discovers models)
-    if (showChatGptInAppLogin) {
-        InAppAccountLoginDialog(
-            title = "تسجيل دخول حساب ChatGPT / OpenAI",
-            portalUrl = AccountAuthHelper.CHATGPT_ACCOUNT_PORTAL,
+    // 2. Direct Zero-Cost ChatGPT Plus Subscription Login Window (`chatgpt.com`)
+    if (showChatGptDirectLogin) {
+        DirectWebSubscriptionLoginDialog(
             isGemini = false,
-            onCredentialCaptured = { capturedKey ->
-                showChatGptInAppLogin = false
+            onConnected = { tier, models ->
+                showChatGptDirectLogin = false
                 scope.launch {
-                    val openAiBase = settings.agents.firstOrNull { it.id == "builtin_openai" }
+                    val base = settings.agents.firstOrNull { it.id == "builtin_openai" }
                         ?: AiAgentProfile.defaultBuiltInAgents()[1]
-                    val disc = aiClient.discoverModelsAndTier(
-                        rawBaseUrl = openAiBase.baseUrl,
-                        apiKeyOrToken = capturedKey,
-                        protocolHint = AgentProtocol.OPENAI_COMPATIBLE,
-                        authMode = AuthMode.API_KEY
+                    prefs.upsertAgent(
+                        base.copy(
+                            authMode = AuthMode.WEB_SUBSCRIPTION,
+                            webSessionConnected = true,
+                            baseUrl = DirectSubscriptionWebEngine.CHATGPT_WEB_URL,
+                            subscriptionTier = tier,
+                            availableModels = models,
+                            selectedModel = models.firstOrNull() ?: "GPT-4o (Plus)",
+                            isActiveForImages = true
+                        )
                     )
-                    val updated = disc.fold(
-                        onSuccess = { info ->
-                            openAiBase.copy(
-                                apiKeyOrToken = capturedKey,
-                                availableModels = info.models,
-                                selectedModel = info.recommendedModel,
-                                subscriptionTier = info.detectedTier,
-                                dailyTokenLimit = info.suggestedDailyTokenLimit ?: openAiBase.dailyTokenLimit,
-                                isActiveForImages = true
-                            )
-                        },
-                        onFailure = {
-                            openAiBase.copy(
-                                apiKeyOrToken = capturedKey,
-                                isActiveForImages = true
-                            )
-                        }
-                    )
-                    prefs.upsertAgent(updated)
                     Toast.makeText(
                         context,
-                        "✅ تم ربط حساب ChatGPT وتفعيل النموذج (${updated.selectedModel}) تلقائياً!",
+                        "✅ تم تفعيل اشتراكك المباشر في ChatGPT Plus بدون أي مفاتيح أو رسوم إضافية!",
                         Toast.LENGTH_LONG
                     ).show()
                 }
             },
-            onDismiss = { showChatGptInAppLogin = false }
+            onDismiss = { showChatGptDirectLogin = false }
         )
     }
 
@@ -283,27 +171,38 @@ fun AgentsAndQuotasTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Global Token Usage Overview Bar across all connected sites/agents
+        // Global Token Usage Overview Bar across all connected agents
         TotalQuotaSummaryCard(agents = settings.agents)
 
-        // Direct Account Connection Banner (Google Gemini + ChatGPT)
+        // Direct Zero-Fee Consumer Subscription Card (Gemini Pro & ChatGPT Plus)
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(18.dp))
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Verified,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "💎 استخدام اشتراكك الشخصي المباشر (0$ رسوم API — بدون مفاتيح!)",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
                 Text(
-                    text = "🔗 تسجيل الدخول المباشر بالحسابات واختيار النموذج حسب اشتراكك",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "اختر حسابك على جوجل أو سجّل دخولك من داخل التطبيق ليتم ربط اشتراكك وجلب كل النماذج المتاحة لحسابك تلقائياً.",
+                    text = "سجّل دخولك مباشرة إلى حسابك العادي في (gemini.google.com) و (chatgpt.com) من داخل التطبيق ليعمل المساعد على باقة Gemini Pro و ChatGPT Plus الخاصة بك مباشرة بدون أي مفاتيح API أو نفقات إضافية!",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -313,38 +212,22 @@ fun AgentsAndQuotasTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
-                        onClick = {
-                            runCatching {
-                                nativeAccountPickerLauncher.launch(
-                                    AccountAuthHelper.buildNativeGoogleAccountPickerIntent()
-                                )
-                            }.onFailure {
-                                showGeminiInAppLogin = true
-                            }
-                        },
-                        enabled = !isFetchingGoogleOAuth,
+                        onClick = { showGeminiDirectLogin = true },
                         modifier = Modifier.weight(1f)
                     ) {
-                        if (isFetchingGoogleOAuth) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                        } else {
-                            Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                        }
+                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("دخول حساب Gemini", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("اشتراك Gemini Pro", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
 
-                    OutlinedButton(
-                        onClick = { showChatGptInAppLogin = true },
-                        modifier = Modifier.weight(1f)
+                    Button(
+                        onClick = { showChatGptDirectLogin = true },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
                     ) {
-                        Icon(Icons.Default.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("دخول حساب ChatGPT", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("اشتراك ChatGPT Plus", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -355,17 +238,17 @@ fun AgentsAndQuotasTab(
             AgentProfileCard(
                 agent = agent,
                 aiClient = aiClient,
-                onOpenInAppLogin = {
+                onOpenDirectSubscriptionLogin = {
                     if (agent.id == "builtin_gemini") {
-                        showGeminiInAppLogin = true
+                        showGeminiDirectLogin = true
                     } else if (agent.id == "builtin_openai") {
-                        showChatGptInAppLogin = true
+                        showChatGptDirectLogin = true
                     }
                 },
                 onSaveAgent = { updated ->
                     scope.launch {
                         prefs.upsertAgent(updated)
-                        Toast.makeText(context, "تم تحديث ${updated.name}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "تم حفظ إعدادات ${updated.name}", Toast.LENGTH_SHORT).show()
                     }
                 },
                 onResetTokens = {
@@ -375,23 +258,23 @@ fun AgentsAndQuotasTab(
                     {
                         scope.launch {
                             prefs.deleteCustomAgent(agent.id)
-                            Toast.makeText(context, "تم حذف الوكيل المخصص", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "تم حذف الموقع المخصص", Toast.LENGTH_SHORT).show()
                         }
                     }
                 } else null
             )
         }
 
-        // Add Custom Website / AI Provider (URL + Key -> Auto Fetch Models)
+        // Optional External Website / Provider via URL + Key (kept cleanly separate for external sites!)
         if (!showAddProviderForm) {
-            Button(
+            OutlinedButton(
                 onClick = { showAddProviderForm = true },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Icon(Icons.Default.Add, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("إضافة موقع ذكاء اصطناعي جديد (الرابط + المفتاح + جلب النماذج تلقائياً)", fontWeight = FontWeight.Bold)
+                Text("إضافة موقع خارجي آخر (الرابط + المفتاح + جلب النماذج تلقائياً)", fontWeight = FontWeight.Bold)
             }
         } else {
             AddCustomProviderCard(
@@ -447,7 +330,7 @@ private fun TotalQuotaSummaryCard(agents: List<AiAgentProfile>) {
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
             Text(
-                text = "الوكلاء النشطون لتحليل الصور: ${agents.count { it.isActiveForImages && it.isReady() }} من أصل ${agents.size}",
+                text = "الوكلاء الجاهزون والنشطون لتحليل الصور: ${agents.count { it.isActiveForImages && it.isReady() }} من أصل ${agents.size}",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -459,7 +342,7 @@ private fun TotalQuotaSummaryCard(agents: List<AiAgentProfile>) {
 private fun AgentProfileCard(
     agent: AiAgentProfile,
     aiClient: CustomAiClient,
-    onOpenInAppLogin: () -> Unit,
+    onOpenDirectSubscriptionLogin: () -> Unit,
     onSaveAgent: (AiAgentProfile) -> Unit,
     onResetTokens: () -> Unit,
     onDelete: (() -> Unit)?
@@ -467,7 +350,9 @@ private fun AgentProfileCard(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val numFmt = remember { NumberFormat.getNumberInstance(Locale.US) }
+    val isBuiltInConsumerAgent = agent.id == "builtin_gemini" || agent.id == "builtin_openai"
 
+    var authMode by remember(agent.authMode) { mutableStateOf(agent.authMode) }
     var baseUrl by remember(agent.baseUrl) { mutableStateOf(agent.baseUrl) }
     var apiKey by remember(agent.apiKeyOrToken) { mutableStateOf(agent.apiKeyOrToken) }
     var dailyLimitText by remember(agent.dailyTokenLimit) { mutableStateOf(agent.dailyTokenLimit.toString()) }
@@ -496,9 +381,9 @@ private fun AgentProfileCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header row: Name + Subscription Tier + Active Switch for Image Analysis
+            // Header row: Name + Subscription Status + Active Switch
             Row(
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -506,20 +391,23 @@ private fun AgentProfileCard(
                     Text(
                         text = "🤖 ${agent.name}",
                         fontWeight = FontWeight.ExtraBold,
-                        fontSize = 17.sp,
+                        fontSize = 16.sp,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = buildString {
-                            append("الاشتراك: $tierBadge")
-                            if (agent.accountEmail.isNotBlank()) append(" • ${agent.accountEmail}")
+                        text = if (authMode == AuthMode.WEB_SUBSCRIPTION) {
+                            if (agent.webSessionConnected) "🟢 متصل باشتراكك الشخصي المباشر (بدون مفاتيح • 0$ رسوم)"
+                            else "⚪ اضغط زر تسجيل الدخول بالأسفل لتفعيل اشتراكك المباشر"
+                        } else {
+                            "الاشتراك: $tierBadge"
                         },
                         fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (agent.isReady()) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
-                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Switch(
                         checked = agent.isActiveForImages,
                         onCheckedChange = { checked ->
@@ -545,7 +433,7 @@ private fun AgentProfileCard(
             ) {
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -572,57 +460,73 @@ private fun AgentProfileCard(
                 )
             }
 
-            // In-App Smart Login Sheet button for Gemini / OpenAI
-            if (agent.id == "builtin_gemini" || agent.id == "builtin_openai") {
-                OutlinedButton(
-                    onClick = onOpenInAppLogin,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.Login, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (agent.id == "builtin_gemini") "تسجيل دخول حساب Google Gemini من داخل التطبيق (ربط تلقائي)"
-                        else "تسجيل دخول حساب ChatGPT من داخل التطبيق (ربط تلقائي)",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+            // Mode switcher for Gemini / ChatGPT: Direct Subscription (Default, No Keys!) vs External API Key
+            if (isBuiltInConsumerAgent) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = authMode == AuthMode.WEB_SUBSCRIPTION,
+                        onClick = {
+                            authMode = AuthMode.WEB_SUBSCRIPTION
+                            onSaveAgent(agent.copy(authMode = AuthMode.WEB_SUBSCRIPTION))
+                        },
+                        label = { Text("💎 اشتراكي المباشر (بدون مفاتيح)", fontSize = 11.sp) }
+                    )
+                    FilterChip(
+                        selected = authMode == AuthMode.API_KEY,
+                        onClick = {
+                            authMode = AuthMode.API_KEY
+                            val apiDefaultUrl = if (agent.id == "builtin_gemini") {
+                                "https://generativelanguage.googleapis.com/v1beta"
+                            } else {
+                                "https://api.openai.com/v1"
+                            }
+                            baseUrl = apiDefaultUrl
+                            onSaveAgent(agent.copy(authMode = AuthMode.API_KEY, baseUrl = apiDefaultUrl))
+                        },
+                        label = { Text("مفتاح API (اختياري)", fontSize = 11.sp) }
                     )
                 }
             }
 
-            // URL & API Key fields
-            OutlinedTextField(
-                value = baseUrl,
-                onValueChange = { baseUrl = it },
-                label = { Text("رابط الموقع (API Base URL)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
+            if (authMode == AuthMode.WEB_SUBSCRIPTION) {
+                // ZERO-KEY DIRECT SUBSCRIPTION UI! No API Key fields at all!
+                Button(
+                    onClick = onOpenDirectSubscriptionLogin,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (agent.webSessionConnected) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.primary
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (agent.webSessionConnected) Icons.Default.CheckCircle
+                        else Icons.AutoMirrored.Filled.Login,
+                        contentDescription = null,
+                        tint = if (agent.webSessionConnected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (agent.webSessionConnected) {
+                            "متصل بحسابك المباشر ✅ (اضغط لفتح حسابك أو تبديل النموذج)"
+                        } else {
+                            if (agent.id == "builtin_gemini") "تسجيل دخول حساب Gemini Pro المباشر (بدون مفتاح)"
+                            else "تسجيل دخول حساب ChatGPT Plus المباشر (بدون مفتاح)"
+                        },
+                        color = if (agent.webSessionConnected) MaterialTheme.colorScheme.onPrimaryContainer
+                        else MaterialTheme.colorScheme.onPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
 
-            OutlinedTextField(
-                value = apiKey,
-                onValueChange = { apiKey = it },
-                label = { Text(if (agent.authMode == AuthMode.GOOGLE_OAUTH) "رمز حساب جوجل المتصل / أو مفتاح API" else "مفتاح الحساب (API Key)") },
-                visualTransformation = PasswordVisualTransformation(),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            // Auto-fetch models button + Dropdown selector for this agent's model list
-            Row(
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
+                // Model selector + Daily Token Limit ceiling
+                Box(modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = { showModelMenu = true },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "النموذج: ${selectedModel.ifBlank { "اختر نموذجاً" }} (${modelsList.size})",
-                            maxLines = 1,
-                            fontSize = 12.sp
-                        )
+                        Text("نموذج الاشتراك المختار: $selectedModel", fontSize = 12.sp)
                     }
                     DropdownMenu(
                         expanded = showModelMenu,
@@ -634,92 +538,165 @@ private fun AgentProfileCard(
                                 onClick = {
                                     selectedModel = m
                                     showModelMenu = false
+                                    onSaveAgent(agent.copy(selectedModel = m))
                                 }
                             )
                         }
                     }
                 }
+
+                OutlinedTextField(
+                    value = dailyLimitText,
+                    onValueChange = { dailyLimitText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("السقف اليومي التقديري للتوكن") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        onSaveAgent(
+                            agent.copy(
+                                selectedModel = selectedModel,
+                                dailyTokenLimit = dailyLimitText.toLongOrNull() ?: agent.dailyTokenLimit
+                            )
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("حفظ السقف اليومي")
+                }
+            } else {
+                // External Website API Mode (URL + API Key + Auto Fetch Models)
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    label = { Text("رابط الموقع (API Base URL)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    label = { Text("المفتاح (API Key)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        OutlinedButton(
+                            onClick = { showModelMenu = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "النموذج: ${selectedModel.ifBlank { "اختر نموذجاً" }} (${modelsList.size})",
+                                maxLines = 1,
+                                fontSize = 12.sp
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showModelMenu,
+                            onDismissRequest = { showModelMenu = false }
+                        ) {
+                            modelsList.forEach { m ->
+                                DropdownMenuItem(
+                                    text = { Text(m, fontSize = 13.sp) },
+                                    onClick = {
+                                        selectedModel = m
+                                        showModelMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            isFetchingModels = true
+                            scope.launch {
+                                val res = aiClient.discoverModelsAndTier(
+                                    rawBaseUrl = baseUrl,
+                                    apiKeyOrToken = apiKey,
+                                    protocolHint = agent.protocol,
+                                    authMode = AuthMode.API_KEY
+                                )
+                                res.fold(
+                                    onSuccess = { info ->
+                                        modelsList = info.models
+                                        selectedModel = info.recommendedModel
+                                        tierBadge = info.detectedTier
+                                        info.suggestedDailyTokenLimit?.let { dailyLimitText = it.toString() }
+                                        onSaveAgent(
+                                            agent.copy(
+                                                baseUrl = baseUrl.trim(),
+                                                apiKeyOrToken = apiKey.trim(),
+                                                authMode = AuthMode.API_KEY,
+                                                availableModels = info.models,
+                                                selectedModel = info.recommendedModel,
+                                                subscriptionTier = info.detectedTier,
+                                                dailyTokenLimit = dailyLimitText.toLongOrNull() ?: agent.dailyTokenLimit
+                                            )
+                                        )
+                                        Toast.makeText(
+                                            context,
+                                            "تم جلب ${info.models.size} نموذج تلقائياً!",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    },
+                                    onFailure = { err ->
+                                        Toast.makeText(context, err.message ?: "تعذر جلب النماذج", Toast.LENGTH_LONG).show()
+                                    }
+                                )
+                                isFetchingModels = false
+                            }
+                        },
+                        enabled = !isFetchingModels
+                    ) {
+                        if (isFetchingModels) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("جلب النماذج", fontSize = 12.sp)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = dailyLimitText,
+                    onValueChange = { dailyLimitText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("السقف اليومي للتوكن") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 Button(
                     onClick = {
-                        isFetchingModels = true
-                        scope.launch {
-                            val mode = if (apiKey != agent.apiKeyOrToken) AuthMode.API_KEY else agent.authMode
-                            val res = aiClient.discoverModelsAndTier(
-                                rawBaseUrl = baseUrl,
-                                apiKeyOrToken = apiKey,
-                                protocolHint = agent.protocol,
-                                authMode = mode
+                        onSaveAgent(
+                            agent.copy(
+                                baseUrl = baseUrl.trim(),
+                                apiKeyOrToken = apiKey.trim(),
+                                authMode = AuthMode.API_KEY,
+                                selectedModel = selectedModel.trim(),
+                                availableModels = modelsList,
+                                subscriptionTier = tierBadge,
+                                dailyTokenLimit = dailyLimitText.toLongOrNull() ?: 500_000L
                             )
-                            res.fold(
-                                onSuccess = { info ->
-                                    modelsList = info.models
-                                    selectedModel = info.recommendedModel
-                                    tierBadge = info.detectedTier
-                                    info.suggestedDailyTokenLimit?.let { dailyLimitText = it.toString() }
-                                    val updated = agent.copy(
-                                        baseUrl = baseUrl.trim(),
-                                        apiKeyOrToken = apiKey.trim(),
-                                        authMode = mode,
-                                        availableModels = info.models,
-                                        selectedModel = info.recommendedModel,
-                                        subscriptionTier = info.detectedTier,
-                                        dailyTokenLimit = dailyLimitText.toLongOrNull() ?: agent.dailyTokenLimit
-                                    )
-                                    onSaveAgent(updated)
-                                    Toast.makeText(
-                                        context,
-                                        "تم جلب ${info.models.size} نموذج واختيار (${info.recommendedModel}) تلقائياً!",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                },
-                                onFailure = { err ->
-                                    Toast.makeText(context, err.message ?: "تعذر جلب النماذج", Toast.LENGTH_LONG).show()
-                                }
-                            )
-                            isFetchingModels = false
-                        }
-                    },
-                    enabled = !isFetchingModels
-                ) {
-                    if (isFetchingModels) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("جلب النماذج", fontSize = 12.sp)
-                }
-            }
-
-            OutlinedTextField(
-                value = dailyLimitText,
-                onValueChange = { dailyLimitText = it.filter { ch -> ch.isDigit() } },
-                label = { Text("السقف اليومي للتوكن (Daily Token Limit)") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Button(
-                onClick = {
-                    val mode = if (apiKey != agent.apiKeyOrToken) AuthMode.API_KEY else agent.authMode
-                    onSaveAgent(
-                        agent.copy(
-                            baseUrl = baseUrl.trim(),
-                            apiKeyOrToken = apiKey.trim(),
-                            authMode = mode,
-                            selectedModel = selectedModel.trim(),
-                            availableModels = modelsList,
-                            subscriptionTier = tierBadge,
-                            dailyTokenLimit = dailyLimitText.toLongOrNull() ?: 500_000L
                         )
-                    )
-                },
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
-            ) {
-                Text("حفظ إعدادات (${agent.name})", fontWeight = FontWeight.Bold)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("حفظ إعدادات (${agent.name})", fontWeight = FontWeight.Bold)
+                }
             }
         }
     }
@@ -742,7 +719,7 @@ private fun AddCustomProviderCard(
     var protocol by remember { mutableStateOf(AgentProtocol.OPENAI_COMPATIBLE) }
     var fetchedModels by remember { mutableStateOf<List<String>>(emptyList()) }
     var selectedModel by remember { mutableStateOf("") }
-    var detectedTier by remember { mutableStateOf("مزود مخصص") }
+    var detectedTier by remember { mutableStateOf("مزود خارجي مخصص") }
     var isFetching by remember { mutableStateOf(false) }
 
     Card(
@@ -757,9 +734,9 @@ private fun AddCustomProviderCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "➕ إضافة موقع / وكيل ذكاء اصطناعي مخصص",
+                text = "➕ إضافة موقع خارجي (الرابط + المفتاح -> جلب النماذج تلقائياً)",
                 fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
+                fontSize = 15.sp,
                 color = MaterialTheme.colorScheme.primary
             )
 
@@ -772,7 +749,6 @@ private fun AddCustomProviderCard(
                     onClick = {
                         name = "OpenRouter"
                         baseUrl = "https://openrouter.ai/api/v1"
-                        protocol = AgentProtocol.OPENAI_COMPATIBLE
                     },
                     label = { Text("OpenRouter", fontSize = 11.sp) }
                 )
@@ -781,7 +757,6 @@ private fun AddCustomProviderCard(
                     onClick = {
                         name = "Groq Cloud"
                         baseUrl = "https://api.groq.com/openai/v1"
-                        protocol = AgentProtocol.OPENAI_COMPATIBLE
                     },
                     label = { Text("Groq", fontSize = 11.sp) }
                 )
@@ -790,7 +765,6 @@ private fun AddCustomProviderCard(
                     onClick = {
                         name = "DeepSeek"
                         baseUrl = "https://api.deepseek.com/v1"
-                        protocol = AgentProtocol.OPENAI_COMPATIBLE
                     },
                     label = { Text("DeepSeek", fontSize = 11.sp) }
                 )
@@ -799,7 +773,6 @@ private fun AddCustomProviderCard(
                     onClick = {
                         name = "Together AI"
                         baseUrl = "https://api.together.xyz/v1"
-                        protocol = AgentProtocol.OPENAI_COMPATIBLE
                     },
                     label = { Text("Together", fontSize = 11.sp) }
                 )
@@ -808,7 +781,7 @@ private fun AddCustomProviderCard(
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
-                label = { Text("اسم الوكيل / الموقع (مثلاً OpenRouter)") },
+                label = { Text("اسم الموقع") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -824,7 +797,7 @@ private fun AddCustomProviderCard(
             OutlinedTextField(
                 value = apiKey,
                 onValueChange = { apiKey = it },
-                label = { Text("المفتاح السري (API Key)") },
+                label = { Text("المفتاح (API Key)") },
                 visualTransformation = PasswordVisualTransformation(),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
@@ -865,7 +838,7 @@ private fun AddCustomProviderCard(
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(modifier = Modifier.width(8.dp))
                 }
-                Text("1. الاتصال بالموقع وجلب جميع النماذج المتاحة تلقائياً")
+                Text("1. الاتصال بالموقع وجلب النماذج تلقائياً")
             }
 
             if (fetchedModels.isNotEmpty()) {
@@ -896,6 +869,7 @@ private fun AddCustomProviderCard(
                             AiAgentProfile(
                                 name = cleanName,
                                 protocol = protocol,
+                                authMode = AuthMode.API_KEY,
                                 subscriptionTier = detectedTier,
                                 baseUrl = baseUrl.trim(),
                                 apiKeyOrToken = apiKey.trim(),
@@ -909,7 +883,7 @@ private fun AddCustomProviderCard(
                     enabled = apiKey.isNotBlank(),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("2. حفظ وتفعيل الوكيل", fontWeight = FontWeight.Bold)
+                    Text("2. حفظ وتفعيل", fontWeight = FontWeight.Bold)
                 }
             }
         }
