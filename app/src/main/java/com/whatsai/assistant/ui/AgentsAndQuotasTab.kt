@@ -1,5 +1,6 @@
 package com.whatsai.assistant.ui
 
+import android.accounts.AccountManager
 import android.app.Activity
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,7 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,7 +53,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -62,9 +62,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.whatsai.assistant.ai.CustomAiClient
 import com.whatsai.assistant.auth.AccountAuthHelper
+import com.whatsai.assistant.auth.GoogleTokenResult
+import com.whatsai.assistant.auth.InAppAccountLoginDialog
 import com.whatsai.assistant.data.AgentProtocol
 import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AssistantPreferences
@@ -85,70 +86,194 @@ fun AgentsAndQuotasTab(
 
     var isFetchingGoogleOAuth by remember { mutableStateOf(false) }
     var showAddProviderForm by remember { mutableStateOf(false) }
+    var selectedGoogleEmail by remember { mutableStateOf("") }
+    var showGeminiInAppLogin by remember { mutableStateOf(false) }
+    var showChatGptInAppLogin by remember { mutableStateOf(false) }
 
-    // Native Google Account Sign-In launcher for direct Gemini Account OAuth linking
-    val googleSignInLauncher = rememberLauncherForActivityResult(
+    suspend fun applyGeminiOAuthToken(email: String, oauthToken: String) {
+        val geminiBase = settings.agents.firstOrNull { it.id == "builtin_gemini" }
+            ?: AiAgentProfile.defaultBuiltInAgents().first()
+
+        val discovery = aiClient.discoverModelsAndTier(
+            rawBaseUrl = geminiBase.baseUrl,
+            apiKeyOrToken = oauthToken,
+            protocolHint = AgentProtocol.GEMINI,
+            authMode = AuthMode.GOOGLE_OAUTH
+        )
+
+        discovery.fold(
+            onSuccess = { info ->
+                val updated = geminiBase.copy(
+                    authMode = AuthMode.GOOGLE_OAUTH,
+                    accountEmail = email,
+                    apiKeyOrToken = oauthToken,
+                    availableModels = info.models,
+                    selectedModel = info.recommendedModel,
+                    subscriptionTier = "${info.detectedTier} ($email)",
+                    dailyTokenLimit = info.suggestedDailyTokenLimit ?: geminiBase.dailyTokenLimit,
+                    isActiveForImages = true
+                )
+                prefs.upsertAgent(updated)
+                Toast.makeText(
+                    context,
+                    "✅ تم تسجيل الدخول بحساب ($email) وجلب ${info.models.size} نموذج حسب اشتراكك!",
+                    Toast.LENGTH_LONG
+                ).show()
+            },
+            onFailure = {
+                // Google account selected successfully, open built-in Gemini login sheet pre-routed to this email
+                selectedGoogleEmail = email
+                showGeminiInAppLogin = true
+            }
+        )
+    }
+
+    // 2. OAuth Consent Recovery Launcher (when Android asks user to click "Allow" for their Google account)
+    val googleConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        val email = selectedGoogleEmail
+        if (res.resultCode == Activity.RESULT_OK && email.isNotBlank()) {
+            isFetchingGoogleOAuth = true
+            scope.launch {
+                when (val retry = AccountAuthHelper.requestGoogleGeminiToken(context, email)) {
+                    is GoogleTokenResult.Success -> applyGeminiOAuthToken(email, retry.accessToken)
+                    else -> showGeminiInAppLogin = true
+                }
+                isFetchingGoogleOAuth = false
+            }
+        } else if (email.isNotBlank()) {
+            showGeminiInAppLogin = true
+        }
+    }
+
+    // 1. SHA-1-Free Native Android Google Account Picker Launcher (NEVER exits silently!)
+    val nativeAccountPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
-            val signedInAccount = runCatching { task.result }.getOrNull()
-            val androidAccount = signedInAccount?.account
-            if (androidAccount != null) {
+            val email = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty()
+            if (email.isNotBlank()) {
+                selectedGoogleEmail = email
                 isFetchingGoogleOAuth = true
                 scope.launch {
-                    val tokenRes = AccountAuthHelper.fetchGoogleOAuthAccessToken(context, androidAccount)
-                    tokenRes.fold(
-                        onSuccess = { oauthToken ->
-                            val geminiBase = settings.agents.firstOrNull { it.id == "builtin_gemini" }
-                                ?: AiAgentProfile.defaultBuiltInAgents().first()
-
-                            val discovery = aiClient.discoverModelsAndTier(
-                                rawBaseUrl = geminiBase.baseUrl,
-                                apiKeyOrToken = oauthToken,
-                                protocolHint = AgentProtocol.GEMINI,
-                                authMode = AuthMode.GOOGLE_OAUTH
-                            )
-
-                            val updated = discovery.fold(
-                                onSuccess = { info ->
-                                    geminiBase.copy(
-                                        authMode = AuthMode.GOOGLE_OAUTH,
-                                        accountEmail = signedInAccount.email.orEmpty(),
-                                        apiKeyOrToken = oauthToken,
-                                        availableModels = info.models,
-                                        selectedModel = info.recommendedModel,
-                                        subscriptionTier = info.detectedTier,
-                                        dailyTokenLimit = info.suggestedDailyTokenLimit ?: geminiBase.dailyTokenLimit,
-                                        isActiveForImages = true
-                                    )
-                                },
-                                onFailure = {
-                                    geminiBase.copy(
-                                        authMode = AuthMode.GOOGLE_OAUTH,
-                                        accountEmail = signedInAccount.email.orEmpty(),
-                                        apiKeyOrToken = oauthToken,
-                                        subscriptionTier = "مربوط بحساب جوجل (${signedInAccount.email})",
-                                        isActiveForImages = true
-                                    )
-                                }
-                            )
-                            prefs.upsertAgent(updated)
-                            Toast.makeText(context, "تم ربط حساب Google Gemini واختيار النموذج حسب اشتراكك!", Toast.LENGTH_LONG).show()
-                        },
-                        onFailure = {
-                            Toast.makeText(
-                                context,
-                                "تم تسجيل الدخول (${signedInAccount.email}) — افتح بوابة مفتاح حساب Gemini لمزامنة اشتراكك مباشرة.",
-                                Toast.LENGTH_LONG
-                            ).show()
-                            AccountAuthHelper.openAccountPortalTab(context, AccountAuthHelper.GEMINI_ACCOUNT_KEY_PORTAL)
+                    when (val tokenRes = AccountAuthHelper.requestGoogleGeminiToken(context, email)) {
+                        is GoogleTokenResult.Success -> {
+                            applyGeminiOAuthToken(email, tokenRes.accessToken)
                         }
-                    )
+                        is GoogleTokenResult.NeedsUserConsent -> {
+                            googleConsentLauncher.launch(tokenRes.consentIntent)
+                        }
+                        is GoogleTokenResult.FallbackToPortal -> {
+                            // Seamlessly open in-app login window pre-selected with user's chosen email!
+                            showGeminiInAppLogin = true
+                        }
+                    }
                     isFetchingGoogleOAuth = false
                 }
             }
         }
+    }
+
+    // Built-in In-App Login Dialog for Google Gemini (auto-captures key & discovers models)
+    if (showGeminiInAppLogin) {
+        InAppAccountLoginDialog(
+            title = "تسجيل دخول حساب Google Gemini",
+            portalUrl = AccountAuthHelper.GEMINI_ACCOUNT_KEY_PORTAL,
+            selectedEmailHint = selectedGoogleEmail,
+            isGemini = true,
+            onCredentialCaptured = { capturedKey ->
+                showGeminiInAppLogin = false
+                isFetchingGoogleOAuth = true
+                scope.launch {
+                    val geminiBase = settings.agents.firstOrNull { it.id == "builtin_gemini" }
+                        ?: AiAgentProfile.defaultBuiltInAgents().first()
+                    val disc = aiClient.discoverModelsAndTier(
+                        rawBaseUrl = geminiBase.baseUrl,
+                        apiKeyOrToken = capturedKey,
+                        protocolHint = AgentProtocol.GEMINI,
+                        authMode = AuthMode.API_KEY
+                    )
+                    val updated = disc.fold(
+                        onSuccess = { info ->
+                            geminiBase.copy(
+                                authMode = AuthMode.API_KEY,
+                                accountEmail = selectedGoogleEmail,
+                                apiKeyOrToken = capturedKey,
+                                availableModels = info.models,
+                                selectedModel = info.recommendedModel,
+                                subscriptionTier = info.detectedTier,
+                                dailyTokenLimit = info.suggestedDailyTokenLimit ?: geminiBase.dailyTokenLimit,
+                                isActiveForImages = true
+                            )
+                        },
+                        onFailure = {
+                            geminiBase.copy(
+                                authMode = AuthMode.API_KEY,
+                                accountEmail = selectedGoogleEmail,
+                                apiKeyOrToken = capturedKey,
+                                isActiveForImages = true
+                            )
+                        }
+                    )
+                    prefs.upsertAgent(updated)
+                    isFetchingGoogleOAuth = false
+                    Toast.makeText(
+                        context,
+                        "✅ تم ربط حساب Google Gemini وتفعيل النموذج (${updated.selectedModel}) تلقائياً!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            },
+            onDismiss = { showGeminiInAppLogin = false }
+        )
+    }
+
+    // Built-in In-App Login Dialog for ChatGPT / OpenAI (auto-captures key & discovers models)
+    if (showChatGptInAppLogin) {
+        InAppAccountLoginDialog(
+            title = "تسجيل دخول حساب ChatGPT / OpenAI",
+            portalUrl = AccountAuthHelper.CHATGPT_ACCOUNT_PORTAL,
+            isGemini = false,
+            onCredentialCaptured = { capturedKey ->
+                showChatGptInAppLogin = false
+                scope.launch {
+                    val openAiBase = settings.agents.firstOrNull { it.id == "builtin_openai" }
+                        ?: AiAgentProfile.defaultBuiltInAgents()[1]
+                    val disc = aiClient.discoverModelsAndTier(
+                        rawBaseUrl = openAiBase.baseUrl,
+                        apiKeyOrToken = capturedKey,
+                        protocolHint = AgentProtocol.OPENAI_COMPATIBLE,
+                        authMode = AuthMode.API_KEY
+                    )
+                    val updated = disc.fold(
+                        onSuccess = { info ->
+                            openAiBase.copy(
+                                apiKeyOrToken = capturedKey,
+                                availableModels = info.models,
+                                selectedModel = info.recommendedModel,
+                                subscriptionTier = info.detectedTier,
+                                dailyTokenLimit = info.suggestedDailyTokenLimit ?: openAiBase.dailyTokenLimit,
+                                isActiveForImages = true
+                            )
+                        },
+                        onFailure = {
+                            openAiBase.copy(
+                                apiKeyOrToken = capturedKey,
+                                isActiveForImages = true
+                            )
+                        }
+                    )
+                    prefs.upsertAgent(updated)
+                    Toast.makeText(
+                        context,
+                        "✅ تم ربط حساب ChatGPT وتفعيل النموذج (${updated.selectedModel}) تلقائياً!",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            },
+            onDismiss = { showChatGptInAppLogin = false }
+        )
     }
 
     Column(
@@ -172,13 +297,13 @@ fun AgentsAndQuotasTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "🔗 الربط المباشر بالحسابات واختيار النموذج حسب اشتراكك",
+                    text = "🔗 تسجيل الدخول المباشر بالحسابات واختيار النموذج حسب اشتراكك",
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp,
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "اربط حسابك على Google Gemini أو ChatGPT ليكتشف التطبيق اشتراكك ويجلب جميع النماذج المتاحة لحسابك تلقائياً.",
+                    text = "اختر حسابك على جوجل أو سجّل دخولك من داخل التطبيق ليتم ربط اشتراكك وجلب كل النماذج المتاحة لحسابك تلقائياً.",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -189,40 +314,54 @@ fun AgentsAndQuotasTab(
                 ) {
                     Button(
                         onClick = {
-                            val client = AccountAuthHelper.buildGoogleSignInClient(context)
-                            googleSignInLauncher.launch(client.signInIntent)
+                            runCatching {
+                                nativeAccountPickerLauncher.launch(
+                                    AccountAuthHelper.buildNativeGoogleAccountPickerIntent()
+                                )
+                            }.onFailure {
+                                showGeminiInAppLogin = true
+                            }
                         },
                         enabled = !isFetchingGoogleOAuth,
                         modifier = Modifier.weight(1f)
                     ) {
                         if (isFetchingGoogleOAuth) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
                         } else {
                             Icon(Icons.Default.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
                         }
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("حساب Gemini", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("دخول حساب Gemini", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
 
                     OutlinedButton(
-                        onClick = {
-                            AccountAuthHelper.openAccountPortalTab(context, AccountAuthHelper.CHATGPT_ACCOUNT_PORTAL)
-                        },
+                        onClick = { showChatGptInAppLogin = true },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("حساب ChatGPT", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("دخول حساب ChatGPT", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
 
-        // Individual Agent Cards (Each agent has its own models list, daily token bar, daily ceiling, and toggle!)
+        // Individual Agent Cards
         settings.agents.forEach { agent ->
             AgentProfileCard(
                 agent = agent,
                 aiClient = aiClient,
+                onOpenInAppLogin = {
+                    if (agent.id == "builtin_gemini") {
+                        showGeminiInAppLogin = true
+                    } else if (agent.id == "builtin_openai") {
+                        showChatGptInAppLogin = true
+                    }
+                },
                 onSaveAgent = { updated ->
                     scope.launch {
                         prefs.upsertAgent(updated)
@@ -320,6 +459,7 @@ private fun TotalQuotaSummaryCard(agents: List<AiAgentProfile>) {
 private fun AgentProfileCard(
     agent: AiAgentProfile,
     aiClient: CustomAiClient,
+    onOpenInAppLogin: () -> Unit,
     onSaveAgent: (AiAgentProfile) -> Unit,
     onResetTokens: () -> Unit,
     onDelete: (() -> Unit)?
@@ -358,7 +498,7 @@ private fun AgentProfileCard(
         ) {
             // Header row: Name + Subscription Tier + Active Switch for Image Analysis
             Row(
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -379,7 +519,7 @@ private fun AgentProfileCard(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                     Switch(
                         checked = agent.isActiveForImages,
                         onCheckedChange = { checked ->
@@ -405,7 +545,7 @@ private fun AgentProfileCard(
             ) {
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -432,24 +572,19 @@ private fun AgentProfileCard(
                 )
             }
 
-            // Quick portal button for Gemini / OpenAI key sync if needed
+            // In-App Smart Login Sheet button for Gemini / OpenAI
             if (agent.id == "builtin_gemini" || agent.id == "builtin_openai") {
-                TextButton(
-                    onClick = {
-                        val url = if (agent.id == "builtin_gemini") {
-                            AccountAuthHelper.GEMINI_ACCOUNT_KEY_PORTAL
-                        } else {
-                            AccountAuthHelper.CHATGPT_ACCOUNT_PORTAL
-                        }
-                        AccountAuthHelper.openAccountPortalTab(context, url)
-                    }
+                OutlinedButton(
+                    onClick = onOpenInAppLogin,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Login, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (agent.id == "builtin_gemini") "فتح حساب Google AI Studio لجلب مفتاح اشتراكك"
-                        else "فتح حساب OpenAI / ChatGPT لجلب مفتاح اشتراكك",
-                        fontSize = 12.sp
+                        text = if (agent.id == "builtin_gemini") "تسجيل دخول حساب Google Gemini من داخل التطبيق (ربط تلقائي)"
+                        else "تسجيل دخول حساب ChatGPT من داخل التطبيق (ربط تلقائي)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -466,7 +601,7 @@ private fun AgentProfileCard(
             OutlinedTextField(
                 value = apiKey,
                 onValueChange = { apiKey = it },
-                label = { Text(if (agent.authMode == AuthMode.GOOGLE_OAUTH) "رمز حساب جوجل / أو مفتاح API" else "مفتاح الحساب (API Key)") },
+                label = { Text(if (agent.authMode == AuthMode.GOOGLE_OAUTH) "رمز حساب جوجل المتصل / أو مفتاح API" else "مفتاح الحساب (API Key)") },
                 visualTransformation = PasswordVisualTransformation(),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
@@ -474,7 +609,7 @@ private fun AgentProfileCard(
 
             // Auto-fetch models button + Dropdown selector for this agent's model list
             Row(
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -628,7 +763,6 @@ private fun AddCustomProviderCard(
                 color = MaterialTheme.colorScheme.primary
             )
 
-            // Quick presets for popular AI sites
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
