@@ -16,20 +16,15 @@ import com.whatsai.assistant.MainActivity
 import com.whatsai.assistant.R
 import com.whatsai.assistant.service.AssistantMonitorService
 
-/**
- * Builds and posts:
- * 1. High-Priority Heads-Up Notifications (إشعار منسدل فوري) that drop down directly at the top
- *    of the screen while the user is inside WhatsApp, complete with BigTextStyle + "نسخ الإجابة"
- *    and "إيقاف المساعد" buttons.
- * 2. Low-Priority background monitor notification with a 1-tap "إيقاف الآن" button.
- */
 object AnswerNotificationHelper {
 
     const val CHANNEL_ANSWERS_ID = "whatsai_instant_answers"
     const val CHANNEL_MONITOR_ID = "whatsai_monitor_status"
+    const val CHANNEL_QUOTA_ALERTS_ID = "whatsai_quota_alerts"
 
     const val MONITOR_NOTIFICATION_ID = 1001
     private var dynamicAnswerId = 2000
+    private var dynamicAlertId = 4000
 
     fun createNotificationChannels(context: Context) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -39,7 +34,16 @@ object AnswerNotificationHelper {
             "إجابات الذكاء الاصطناعي الفورية",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "تظهر كإشعار منسدل فوري أعلى الشاشة أثناء استخدام واتساب مع زر نسخ الإجابة"
+            description = "تظهر كإشعار منسدل فوري أعلى الشاشة مع السؤال والإجابة الصحيحة وزر النسخ"
+            enableVibration(true)
+        }
+
+        val alertsChannel = NotificationChannel(
+            CHANNEL_QUOTA_ALERTS_ID,
+            "تنبيهات الحد اليومي لإرسال الصور",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "تخبرك مسبقاً عند اقتراب أو انتهاء الحد اليومي لرفع الصور أو التحول لإرسال النصوص"
             enableVibration(true)
         }
 
@@ -53,6 +57,7 @@ object AnswerNotificationHelper {
         }
 
         manager.createNotificationChannel(answersChannel)
+        manager.createNotificationChannel(alertsChannel)
         manager.createNotificationChannel(monitorChannel)
     }
 
@@ -75,11 +80,12 @@ object AnswerNotificationHelper {
 
         return NotificationCompat.Builder(context, CHANNEL_MONITOR_ID)
             .setSmallIcon(R.drawable.ic_qs_tile)
-            .setContentTitle("مساعد واتساب الذكي نشط")
-            .setContentText("بانتظار أي صورة سؤال على واتساب للإجابة فوراً")
+            .setContentTitle("✨ WhatsAI Pro نشط الآن")
+            .setContentText("يراقب صور الأسئلة الجديدة (الكاميرا • واتساب • المعرض)")
+            .setColor(0xFF10B981.toInt())
             .setContentIntent(openAppIntent)
             .setOngoing(true)
-            .addAction(0, "إيقاف المساعد", stopIntent)
+            .addAction(0, "⏹ إيقاف المساعد", stopIntent)
             .build()
     }
 
@@ -88,13 +94,7 @@ object AnswerNotificationHelper {
         sender: String,
         answer: String
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
-        }
+        if (!canPostNotifications(context)) return
 
         val notificationId = ++dynamicAnswerId
 
@@ -126,11 +126,12 @@ object AnswerNotificationHelper {
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ANSWERS_ID)
             .setSmallIcon(R.drawable.ic_qs_tile)
-            .setContentTitle("💡 الإجابة جاهزة ($sender)")
+            .setColor(0xFF10B981.toInt())
+            .setContentTitle("✨ الإجابة جاهزة • $sender")
             .setContentText(answer)
             .setStyle(
                 NotificationCompat.BigTextStyle()
-                    .setBigContentTitle("💡 الإجابة جاهزة ($sender)")
+                    .setBigContentTitle("✨ الإجابة جاهزة • $sender")
                     .bigText(answer)
             )
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -143,5 +144,46 @@ object AnswerNotificationHelper {
             .build()
 
         NotificationManagerCompat.from(context).notify(notificationId, notification)
+    }
+
+    /**
+     * Proactively notifies the user when approaching or hitting the daily image upload limit
+     * or when a model stops accepting images and switches to extracted text!
+     */
+    fun showQuotaAlertNotification(
+        context: Context,
+        title: String,
+        message: String
+    ) {
+        if (!canPostNotifications(context)) return
+
+        val openAppIntent = PendingIntent.getActivity(
+            context,
+            3,
+            Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_QUOTA_ALERTS_ID)
+            .setSmallIcon(R.drawable.ic_qs_tile)
+            .setColor(0xFFF59E0B.toInt())
+            .setContentTitle(title)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().setBigContentTitle(title).bigText(message))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent)
+            .build()
+
+        NotificationManagerCompat.from(context).notify(++dynamicAlertId, notification)
+    }
+
+    private fun canPostNotifications(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else true
     }
 }

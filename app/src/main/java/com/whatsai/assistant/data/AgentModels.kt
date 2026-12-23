@@ -13,6 +13,27 @@ enum class DisplayMode {
     BOTH
 }
 
+/**
+ * Controls how incoming images are sent to AI models:
+ * - [AUTO_SMART]: Fast Internet + Image Quota Available -> Sends Direct Image.
+ *                 Weak/Slow Internet OR Daily Image Limit Reached OR Model Rejects Images -> Extracts Arabic+English Text locally & sends Text instantly!
+ * - [DIRECT_IMAGE]: Sends the image directly (automatically falls back to OCR text & warns user if daily image limit is reached or model rejects image uploads).
+ * - [EXTRACT_TEXT_ONLY]: Always extracts Arabic+English text locally in-app (Tesseract 5 + ML Kit) and sends lightweight text only (ultra-fast, works on weakest 2G/3G internet, 0 image quota used!).
+ */
+enum class ImageSendStrategy {
+    AUTO_SMART,
+    DIRECT_IMAGE,
+    EXTRACT_TEXT_ONLY
+}
+
+/**
+ * Controls whether sequential questions/text fallbacks are sent in the SAME ongoing conversation or a NEW fresh conversation!
+ */
+enum class ConversationThreadMode {
+    SAME_CONVERSATION,
+    NEW_CONVERSATION
+}
+
 enum class AgentProtocol {
     GEMINI,
     OPENAI_COMPATIBLE
@@ -25,11 +46,9 @@ enum class AuthMode {
 }
 
 /**
- * Represents an individual AI Agent / Provider profile:
- * - Built-in Gemini Pro & ChatGPT Plus default to [AuthMode.WEB_SUBSCRIPTION] so the user signs into
- *   `gemini.google.com` and `chatgpt.com` directly using their existing paid consumer subscription
- *   with ZERO API keys and ZERO extra pay-as-you-go charges!
- * - Custom sites (OpenRouter, Groq, DeepSeek, etc.) can still use [AuthMode.API_KEY] with auto model discovery.
+ * Represents an individual AI Agent / Provider profile with BOTH:
+ * - Daily Token Usage & Daily Token Ceiling
+ * - Daily Image Upload Count, Daily Image Limit, Pre-Limit Advance Warning, and Auto Image-Rejection Tracking!
  */
 data class AiAgentProfile(
     val id: String = UUID.randomUUID().toString(),
@@ -46,12 +65,20 @@ data class AiAgentProfile(
     val isActiveForImages: Boolean = true,
     val dailyTokenLimit: Long = 500_000L,
     val tokensUsedToday: Long = 0L,
+    val dailyImageLimit: Int = 50,
+    val imagesSentToday: Int = 0,
+    val imageUploadBlockedToday: Boolean = false,
     val lastUsageDate: String = todayDateKey()
 ) {
     fun normalizedForToday(): AiAgentProfile {
         val today = todayDateKey()
         return if (lastUsageDate != today) {
-            copy(tokensUsedToday = 0L, lastUsageDate = today)
+            copy(
+                tokensUsedToday = 0L,
+                imagesSentToday = 0,
+                imageUploadBlockedToday = false,
+                lastUsageDate = today
+            )
         } else {
             this
         }
@@ -61,6 +88,30 @@ data class AiAgentProfile(
         val clean = normalizedForToday()
         if (clean.dailyTokenLimit <= 0L) return 0f
         return (clean.tokensUsedToday.toFloat() / clean.dailyTokenLimit.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun imageUsageRatio(): Float {
+        val clean = normalizedForToday()
+        if (clean.dailyImageLimit <= 0) return 0f
+        return (clean.imagesSentToday.toFloat() / clean.dailyImageLimit.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun remainingImagesToday(): Int {
+        val clean = normalizedForToday()
+        if (clean.imageUploadBlockedToday) return 0
+        return (clean.dailyImageLimit - clean.imagesSentToday).coerceAtLeast(0)
+    }
+
+    fun isNearImageLimit(): Boolean {
+        val clean = normalizedForToday()
+        if (clean.dailyImageLimit <= 0) return false
+        val remaining = clean.dailyImageLimit - clean.imagesSentToday
+        return remaining in 1..3 || clean.imageUsageRatio() >= 0.85f
+    }
+
+    fun hasReachedImageLimit(): Boolean {
+        val clean = normalizedForToday()
+        return clean.imageUploadBlockedToday || (clean.dailyImageLimit > 0 && clean.imagesSentToday >= clean.dailyImageLimit)
     }
 
     fun isReady(): Boolean = when (authMode) {
@@ -83,6 +134,9 @@ data class AiAgentProfile(
         put("isActiveForImages", isActiveForImages)
         put("dailyTokenLimit", dailyTokenLimit)
         put("tokensUsedToday", tokensUsedToday)
+        put("dailyImageLimit", dailyImageLimit)
+        put("imagesSentToday", imagesSentToday)
+        put("imageUploadBlockedToday", imageUploadBlockedToday)
         put("lastUsageDate", lastUsageDate)
     }
 
@@ -135,6 +189,8 @@ data class AiAgentProfile(
                 rawSelected
             }
 
+            val defaultImgLimit = if (id == "builtin_gemini") 100 else 80
+
             return AiAgentProfile(
                 id = id,
                 name = obj.optString("name", "وكيل ذكي"),
@@ -154,6 +210,9 @@ data class AiAgentProfile(
                 isActiveForImages = obj.optBoolean("isActiveForImages", true),
                 dailyTokenLimit = obj.optLong("dailyTokenLimit", 500_000L),
                 tokensUsedToday = obj.optLong("tokensUsedToday", 0L),
+                dailyImageLimit = obj.optInt("dailyImageLimit", defaultImgLimit),
+                imagesSentToday = obj.optInt("imagesSentToday", 0),
+                imageUploadBlockedToday = obj.optBoolean("imageUploadBlockedToday", false),
                 lastUsageDate = obj.optString("lastUsageDate", todayDateKey())
             ).normalizedForToday()
         }
@@ -175,7 +234,8 @@ data class AiAgentProfile(
                     "Gemini Deep Research"
                 ),
                 isActiveForImages = true,
-                dailyTokenLimit = 2_000_000L
+                dailyTokenLimit = 2_000_000L,
+                dailyImageLimit = 100
             ),
             AiAgentProfile(
                 id = "builtin_openai",
@@ -193,7 +253,8 @@ data class AiAgentProfile(
                     "GPT-5.4 Pro"
                 ),
                 isActiveForImages = false,
-                dailyTokenLimit = 1_500_000L
+                dailyTokenLimit = 1_500_000L,
+                dailyImageLimit = 80
             )
         )
     }

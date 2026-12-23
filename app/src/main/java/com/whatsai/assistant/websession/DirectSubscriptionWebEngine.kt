@@ -47,36 +47,27 @@ data class LiveWebAccountDiscovery(
     val detectedTier: String
 )
 
+class ImageUploadLimitReachedException(message: String) : IllegalStateException(message)
+
 /**
- * Direct Consumer Subscription Web Engine v2.3 (`gemini.google.com` & `chatgpt.com`)
+ * Direct Consumer Subscription Web Engine v2.4 (`gemini.google.com` & `chatgpt.com`):
  *
- * Eliminates the 85,000ms timeout completely through 5 architectural fixes:
- *
- * 1. **Real Android `MotionEvent` (`isTrusted = true`) + Native `KeyEvent` Submission:**
- *    Web apps like Google Gemini (Angular) and ChatGPT (React) ignore synthetic JS `.click()` (`isTrusted == false`)
- *    on their Send buttons! Now, JS computes the exact `(x, y)` coordinates of the Composer & Send button and calls
- *    `@JavascriptInterface nativeTap(x, y)` / `nativePressEnter()`, which dispatches a REAL Android `MotionEvent`
- *    (`ACTION_DOWN` -> `ACTION_UP`) directly onto the `WebView`! Chromium treats this as a 100% genuine user tap (`isTrusted = true`).
- *
- * 2. **Live `window.fetch` & `XMLHttpRequest` Network Stream Interceptor:**
- *    Instead of relying only on fragile CSS selectors to read the reply, we hook `window.fetch` and `XMLHttpRequest`
- *    inside the page! The exact millisecond ChatGPT's `/backend-api/conversation` SSE stream or Gemini's
- *    `/_/BardChatUi/.../StreamGenerate` response finishes, we capture the exact answer text straight from the wire
- *    (plus DOM fallback), so it NEVER misses an answer or waits 85 seconds!
- *
- * 3. **Direct Gemini Web RPC Fast-Path (`SNlM0e` + `StreamGenerate`):**
- *    For text/OCR prompts on Gemini, if `WIZ_global_data.SNlM0e` is available on the page, executes a direct
- *    authenticated same-origin `StreamGenerate` RPC fetch or falls back immediately to real-touch UI submission!
- *
- * 4. **Proper Screen-Sized Viewport (`360dp x 640dp`) Behind App UI:**
- *    Instead of clipping the WebView to `1x1` pixel (which causes `IntersectionObserver` & `getBoundingClientRect()`
- *    to mark buttons offscreen/invisible), the host container lays out at `1080x1920` behind the UI (`alpha = 0.02f`)
- *    so every button has valid on-screen coordinates for `MotionEvent` tapping, AND can be toggled visible anytime
- *    via the **"👁 معاينة الجلسة الحية"** button in the Chat tab!
- *
- * 5. **Fast Fail & Live Step Progress (`liveProgressFlow`):**
- *    Reports live progress ("1/4 فتح الجلسة...", "2/4 إدخال السؤال...", "3/4 نقر زر الإرسال الحقيقي...", "4/4 استلام الرد...")
- *    and fails fast in 12s if the send button wasn't triggered instead of hanging silently for 85s!
+ * KEY FIXES FOR GOOGLE GEMINI PRO (v2.4):
+ * 1. **Direct Quill Model Injection (`rich-textarea.__quill`) + Clipboard Paste:**
+ *    Angular on `gemini.google.com` reads from `richTextarea.__quill`, NOT plain `p.textContent`!
+ *    If `p.textContent` is mutated directly, Quill's internal state stays empty and the Send button stays disabled!
+ *    We now update `richTextarea.__quill.setText(promptText)` + dispatch a Quill `ClipboardEvent('paste')` so Angular
+ *    immediately enables the Send button!
+ * 2. **Click Host `<gem-icon-button class="send-button">` AND Inner `<button>` + Wait for Upload Spinner:**
+ *    Gemini's click listener is bound on the `<gem-icon-button class="send-button">` custom element host (or `.send-button-container`),
+ *    and when an image is pasted, Gemini shows an upload progress spinner for 1.5–4 seconds before enabling Send.
+ *    We now wait up to 8 seconds for any upload spinner to finish, then click BOTH the host `<gem-icon-button.send-button>`
+ *    and inner `<button>` + dispatch a real Android `MotionEvent`!
+ * 3. **Direct `content-push.googleapis.com/upload` + `StreamGenerate` RPC Fast-Path (Even With Images!):**
+ *    Uploads the image directly via Gemini's internal `https://content-push.googleapis.com/upload` endpoint (or runs text-only)
+ *    and calls `StreamGenerate` directly when `WIZ_global_data.SNlM0e` is available, falling back seamlessly to Quill UI driver!
+ * 4. **Supports `startNewConversation` (Same Chat vs New Chat)** and **Detects Daily Image Upload Limits**
+ *    (throwing `ImageUploadLimitReachedException` so the pipeline automatically retries as Text-OCR and alerts the user!).
  */
 object DirectSubscriptionWebEngine {
 
@@ -128,9 +119,6 @@ object DirectSubscriptionWebEngine {
         }
     }
 
-    /**
-     * Exposes the live session WebView so the user can optionally inspect it live inside the Chat tab!
-     */
     fun getLiveSessionWebView(context: Context, isGemini: Boolean): WebView {
         return getOrCreateWebView(context.applicationContext, isGemini)
     }
@@ -156,9 +144,6 @@ object DirectSubscriptionWebEngine {
         }
     }
 
-    /**
-     * Live scrapes ALL models currently available in the user's logged-in Gemini or ChatGPT account.
-     */
     suspend fun discoverLiveModelsFromWebSession(
         context: Context,
         isGemini: Boolean,
@@ -171,7 +156,7 @@ object DirectSubscriptionWebEngine {
                 if (isGemini) geminiPendingDeferred = deferred else chatGptPendingDeferred = deferred
 
                 withContext(Dispatchers.Main) {
-                    val wv = existingWebView ?: ensureLoadedWebView(context.applicationContext, isGemini)
+                    val wv = existingWebView ?: ensureLoadedWebView(context.applicationContext, isGemini, forceNewChat = false)
                     wv.onResume()
                     wv.resumeTimers()
 
@@ -220,22 +205,20 @@ object DirectSubscriptionWebEngine {
         }
     }
 
-    /**
-     * Submits a Direct Chat message or Image Q&A prompt using Real Android Touch Dispatch + XHR/SSE Network Interception!
-     */
     suspend fun askDirectWebSubscription(
         context: Context,
         isGemini: Boolean,
         promptText: String,
         selectedModel: String = "",
-        bitmap: Bitmap? = null
+        bitmap: Bitmap? = null,
+        startNewConversation: Boolean = false
     ): Result<String> {
         val mutex = if (isGemini) geminiMutex else chatGptMutex
         return mutex.withLock {
             runCatching {
                 val appCtx = context.applicationContext
                 val providerLabel = if (isGemini) "Gemini Pro" else "ChatGPT Plus"
-                _liveProgress.value = "1/4 جاري تجهيز جلسة $providerLabel..."
+                _liveProgress.value = "1/4 تجهيز جلسة $providerLabel..."
 
                 val tempUriAndB64 = bitmap?.let { prepareTempImage(appCtx, it) }
                 pendingImageFileUri = tempUriAndB64?.first
@@ -244,7 +227,7 @@ object DirectSubscriptionWebEngine {
                 if (isGemini) geminiPendingDeferred = deferred else chatGptPendingDeferred = deferred
 
                 withContext(Dispatchers.Main) {
-                    val webView = ensureLoadedWebView(appCtx, isGemini)
+                    val webView = ensureLoadedWebView(appCtx, isGemini, forceNewChat = startNewConversation)
                     if (webView.parent == null) {
                         reattachWebViewToBestHost(appCtx, webView)
                     }
@@ -253,23 +236,24 @@ object DirectSubscriptionWebEngine {
 
                     installNetworkStreamInterceptor(webView, isGemini)
 
-                    _liveProgress.value = "2/4 جاري إرسال السؤال إلى $providerLabel..."
+                    _liveProgress.value = "2/4 إرسال الطلب إلى $providerLabel..."
                     injectTrustedSubmissionDriver(
                         webView = webView,
                         isGemini = isGemini,
                         requestedModel = selectedModel,
                         promptText = promptText,
-                        imageBase64 = tempUriAndB64?.second
+                        imageBase64 = tempUriAndB64?.second,
+                        startNewChat = startNewConversation
                     )
                 }
 
                 try {
-                    withTimeout(55_000L) {
+                    withTimeout(58_000L) {
                         deferred.await()
                     }
                 } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
                     throw IllegalStateException(
-                        "انتهت مهلة الرد من $providerLabel — افتح تبويب (الدردشة) واضغط زر (👁 معاينة الجلسة الحية) للتأكد من عدم طلب الموقع تسجيل دخول أو تحقق Cloudflare."
+                        "انتهت مهلة الرد من $providerLabel — افتح تبويب (الدردشة) واضغط (👁 معاينة الجلسة) للتأكد من الجلسة."
                     )
                 } finally {
                     _liveProgress.value = ""
@@ -280,7 +264,11 @@ object DirectSubscriptionWebEngine {
         }
     }
 
-    private suspend fun ensureLoadedWebView(appCtx: Context, isGemini: Boolean): WebView {
+    private suspend fun ensureLoadedWebView(
+        appCtx: Context,
+        isGemini: Boolean,
+        forceNewChat: Boolean
+    ): WebView {
         val wv = getOrCreateWebView(appCtx, isGemini)
         if (wv.parent == null) {
             reattachWebViewToBestHost(appCtx, wv)
@@ -292,7 +280,10 @@ object DirectSubscriptionWebEngine {
         val targetUrl = if (isGemini) GEMINI_WEB_URL else CHATGPT_WEB_URL
         val currentUrl = wv.url.orEmpty()
 
-        if (!currentUrl.contains(expectedHost)) {
+        val needsNavigation = !currentUrl.contains(expectedHost) ||
+            (forceNewChat && (currentUrl.contains("/app/") || currentUrl.contains("/c/")))
+
+        if (needsNavigation) {
             val pageLoaded = CompletableDeferred<Unit>()
             wv.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -300,7 +291,7 @@ object DirectSubscriptionWebEngine {
                     if (url?.contains(expectedHost) == true && !pageLoaded.isCompleted) {
                         Handler(Looper.getMainLooper()).postDelayed({
                             if (!pageLoaded.isCompleted) pageLoaded.complete(Unit)
-                        }, 2500L)
+                        }, 2400L)
                     }
                 }
             }
@@ -310,10 +301,6 @@ object DirectSubscriptionWebEngine {
         return wv
     }
 
-    /**
-     * Lays out the WebView at genuine mobile screen size (`1080x1920`) so `getBoundingClientRect()` returns
-     * real positive coordinates and `dispatchTouchEvent` hits the exact Send button!
-     */
     private fun reattachWebViewToBestHost(context: Context, webView: WebView) {
         val activityHost = activityHostRef?.get()
         val targetParent: FrameLayout? = when {
@@ -353,7 +340,6 @@ object DirectSubscriptionWebEngine {
                 @Suppress("DEPRECATION")
                 WindowManager.LayoutParams.TYPE_PHONE
             }
-            // Non-touchable, non-focusable transparent 360x640 window so WebView renders full mobile viewport in background!
             val params = WindowManager.LayoutParams(
                 360,
                 640,
@@ -367,21 +353,15 @@ object DirectSubscriptionWebEngine {
                 x = 0
                 y = 0
             }
-            val host = FrameLayout(appCtx).apply {
-                alpha = 0.01f
-            }
+            val host = FrameLayout(appCtx).apply { alpha = 0.01f }
             wm.addView(host, params)
             backgroundOverlayHost = host
             host
         }.getOrNull()
     }
 
-    /**
-     * Dispatches a REAL Android OS `MotionEvent` (`isTrusted = true` inside Chromium!) at CSS coordinates `(cssX, cssY)`.
-     */
     private fun dispatchTrustedTap(webView: WebView, cssX: Float, cssY: Float) {
         val density = webView.resources.displayMetrics.density
-        // Convert CSS viewport pixels to Android View physical pixels
         @Suppress("DEPRECATION")
         val scale = if (webView.scale > 0.1f) webView.scale else density
         val pxX = (cssX * scale).coerceIn(5f, (webView.width.takeIf { it > 10 } ?: 1080) - 5f)
@@ -414,16 +394,12 @@ object DirectSubscriptionWebEngine {
 
         @JavascriptInterface
         fun nativeTap(cssX: Float, cssY: Float) {
-            mainHandler.post {
-                dispatchTrustedTap(webView, cssX, cssY)
-            }
+            mainHandler.post { dispatchTrustedTap(webView, cssX, cssY) }
         }
 
         @JavascriptInterface
         fun nativePressEnter() {
-            mainHandler.post {
-                dispatchTrustedEnterKey(webView)
-            }
+            mainHandler.post { dispatchTrustedEnterKey(webView) }
         }
 
         @JavascriptInterface
@@ -431,26 +407,28 @@ object DirectSubscriptionWebEngine {
             val clean = answer.trim()
             if (clean.isNotEmpty()) {
                 val d = if (isGemini) geminiPendingDeferred else chatGptPendingDeferred
-                if (d != null && !d.isCompleted) {
-                    d.complete(clean)
-                }
+                if (d != null && !d.isCompleted) d.complete(clean)
+            }
+        }
+
+        @JavascriptInterface
+        fun onImageLimitReached(reason: String) {
+            val d = if (isGemini) geminiPendingDeferred else chatGptPendingDeferred
+            if (d != null && !d.isCompleted) {
+                d.completeExceptionally(ImageUploadLimitReachedException(reason))
             }
         }
 
         @JavascriptInterface
         fun onModelsDiscovered(jsonPayload: String) {
             val d = if (isGemini) geminiPendingDeferred else chatGptPendingDeferred
-            if (d != null && !d.isCompleted) {
-                d.complete(jsonPayload)
-            }
+            if (d != null && !d.isCompleted) d.complete(jsonPayload)
         }
 
         @JavascriptInterface
         fun onSessionError(errorMsg: String) {
             val d = if (isGemini) geminiPendingDeferred else chatGptPendingDeferred
-            if (d != null && !d.isCompleted) {
-                d.completeExceptionally(IllegalStateException(errorMsg))
-            }
+            if (d != null && !d.isCompleted) d.completeExceptionally(IllegalStateException(errorMsg))
         }
     }
 
@@ -500,11 +478,6 @@ object DirectSubscriptionWebEngine {
         return wv
     }
 
-    /**
-     * Hooks `window.fetch` and `XMLHttpRequest` directly inside the page so we intercept ChatGPT's SSE stream
-     * (`/backend-api/conversation`) and Gemini's `StreamGenerate` RPC response the instant it arrives over the network,
-     * even if the site changes its HTML/CSS classes!
-     */
     private fun installNetworkStreamInterceptor(webView: WebView, isGemini: Boolean) {
         val js = """
             (function() {
@@ -513,27 +486,22 @@ object DirectSubscriptionWebEngine {
                 window.__whatsAiLatestWireText = '';
                 window.__whatsAiWireDone = false;
 
-                // Parse ChatGPT SSE chunks (`data: {...}`)
                 function parseChatGptSse(rawChunk) {
                     const lines = rawChunk.split('\n');
                     for (const line of lines) {
                         if (!line.startsWith('data: ')) continue;
                         const payload = line.slice(6).trim();
                         if (payload === '[DONE]') {
-                            if (window.__whatsAiLatestWireText.length > 0) {
-                                window.__whatsAiWireDone = true;
-                            }
+                            if (window.__whatsAiLatestWireText.length > 0) window.__whatsAiWireDone = true;
                             continue;
                         }
                         try {
                             const obj = JSON.parse(payload);
-                            // Format A: standard message object
                             if (obj.message && obj.message.author && obj.message.author.role === 'assistant') {
                                 const parts = (obj.message.content && obj.message.content.parts) || [];
                                 const txt = parts.filter(p => typeof p === 'string').join('');
                                 if (txt) window.__whatsAiLatestWireText = txt;
                             }
-                            // Format B: delta patch encoding (`v` string or patch array)
                             if (typeof obj.v === 'string' && (!obj.o || obj.o === 'append')) {
                                 window.__whatsAiLatestWireText += obj.v;
                             } else if (Array.isArray(obj.v)) {
@@ -548,14 +516,13 @@ object DirectSubscriptionWebEngine {
                     }
                 }
 
-                // Parse Gemini `StreamGenerate` batchexecute chunks (`)]}'\n...`)
-                function parseGeminiRpcBody(rawBody) {
+                function extractBestStringFromGeminiRpc(rawBody) {
                     try {
                         const lines = rawBody.split('\n');
                         for (const line of lines) {
-                            const trimmed = line.trim();
-                            if (!trimmed.startsWith('[[')) continue;
-                            const outer = JSON.parse(trimmed);
+                            const tr = line.trim();
+                            if (!tr.startsWith('[[')) continue;
+                            const outer = JSON.parse(tr);
                             for (const entry of outer) {
                                 if (Array.isArray(entry) && typeof entry[2] === 'string') {
                                     const inner = JSON.parse(entry[2]);
@@ -572,7 +539,6 @@ object DirectSubscriptionWebEngine {
                     } catch (_) {}
                 }
 
-                // 1. Hook window.fetch (used by ChatGPT SSE)
                 const origFetch = window.fetch;
                 if (origFetch) {
                     window.fetch = async function(...args) {
@@ -600,7 +566,7 @@ object DirectSubscriptionWebEngine {
                             } else if (url.includes('StreamGenerate')) {
                                 const clone = resp.clone();
                                 clone.text().then(t => {
-                                    parseGeminiRpcBody(t);
+                                    extractBestStringFromGeminiRpc(t);
                                     if (window.__whatsAiLatestWireText) window.__whatsAiWireDone = true;
                                 }).catch(() => {});
                             }
@@ -609,7 +575,6 @@ object DirectSubscriptionWebEngine {
                     };
                 }
 
-                // 2. Hook XMLHttpRequest (used by Gemini BardFrontendService/StreamGenerate)
                 const origOpen = XMLHttpRequest.prototype.open;
                 const origSend = XMLHttpRequest.prototype.send;
                 XMLHttpRequest.prototype.open = function(method, url, ...rest) {
@@ -622,13 +587,13 @@ object DirectSubscriptionWebEngine {
                         window.__whatsAiWireDone = false;
                         this.addEventListener('progress', () => {
                             try {
-                                if ($isGemini) parseGeminiRpcBody(this.responseText || '');
+                                if ($isGemini) extractBestStringFromGeminiRpc(this.responseText || '');
                                 else parseChatGptSse(this.responseText || '');
                             } catch (_) {}
                         });
                         this.addEventListener('loadend', () => {
                             try {
-                                if ($isGemini) parseGeminiRpcBody(this.responseText || '');
+                                if ($isGemini) extractBestStringFromGeminiRpc(this.responseText || '');
                                 else parseChatGptSse(this.responseText || '');
                                 if (window.__whatsAiLatestWireText) window.__whatsAiWireDone = true;
                             } catch (_) {}
@@ -642,14 +607,15 @@ object DirectSubscriptionWebEngine {
     }
 
     /**
-     * Trusted Touch + Direct RPC + Network/DOM Dual Capture Driver!
+     * v2.4 Gemini Quill + `content-push` RPC + ChatGPT Lexical Driver with Image-Limit Detection!
      */
     private fun injectTrustedSubmissionDriver(
         webView: WebView,
         isGemini: Boolean,
         requestedModel: String,
         promptText: String,
-        imageBase64: String?
+        imageBase64: String?,
+        startNewChat: Boolean
     ) {
         val escapedPrompt = JSONObject.quote(promptText)
         val escapedModel = JSONObject.quote(requestedModel)
@@ -663,6 +629,7 @@ object DirectSubscriptionWebEngine {
                     const targetModel = $escapedModel;
                     const promptText = $escapedPrompt;
                     const imgB64 = $escapedB64;
+                    const startNewChat = $startNewChat;
 
                     window.__whatsAiLatestWireText = '';
                     window.__whatsAiWireDone = false;
@@ -670,103 +637,174 @@ object DirectSubscriptionWebEngine {
                     const href = window.location.href || '';
                     const bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : '';
 
-                    // Fast check for login / Cloudflare verification walls
                     if (href.includes('accounts.google.com') || href.includes('auth.openai.com') || href.includes('/auth/login')) {
-                        WhatsAIWebDriver.onSessionError('الجلسة غير مسجلة الدخول — اضغط زر (👁 معاينة الجلسة) في تبويب الدردشة أو تبويب الوكلاء وسجّل دخولك.');
-                        return;
-                    }
-                    if (/verify you are human|تحقق من أنك إنسان|cloudflare/i.test(bodyTxt) && !document.querySelector('#prompt-textarea')) {
-                        WhatsAIWebDriver.onSessionError('موقع ChatGPT يطلب نقرة تحقق سريعة — اضغط زر (👁 معاينة الجلسة الحية) في تبويب الدردشة لإتمامها في ثانية.');
+                        WhatsAIWebDriver.onSessionError('الجلسة غير مسجلة الدخول — افتح تبويب (الدردشة) واضغط (👁 معاينة الجلسة) لتسجيل الدخول مرة واحدة.');
                         return;
                     }
 
-                    // FAST-PATH FOR GOOGLE GEMINI TEXT/OCR: Direct authenticated same-origin StreamGenerate RPC if SNlM0e token is present & no raw image paste needed!
-                    if (isGemini && !imgB64 && window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
-                        try {
-                            WhatsAIWebDriver.onProgress('2/4 إرسال فوري مباشر عبر جلسة Gemini Pro...');
-                            const atToken = window.WIZ_global_data.SNlM0e;
-                            const blParam = window.WIZ_global_data.cfb2h || '';
-                            const fSid = window.WIZ_global_data.FdrFJe || '';
-                            const reqId = Math.floor(100000 + Math.random() * 800000);
-                            const innerReq = JSON.stringify([
-                                [promptText, 0, null, [], null, null, 0],
-                                ["ar"],
-                                ["", "", ""],
-                                null, null, null, [1], 0, [], []
-                            ]);
-                            const fReq = JSON.stringify([null, innerReq]);
-                            const form = new URLSearchParams();
-                            form.set('f.req', fReq);
-                            form.set('at', atToken);
+                    // Helper to extract SNlM0e token from either window.WIZ_global_data OR inline page <script> tags!
+                    function findGeminiSnlm0eToken() {
+                        if (window.WIZ_global_data && window.WIZ_global_data.SNlM0e) {
+                            return window.WIZ_global_data.SNlM0e;
+                        }
+                        const html = document.documentElement ? document.documentElement.innerHTML : '';
+                        const m = html.match(/"SNlM0e"\s*:\s*"([^"]+)"/);
+                        return m ? m[1] : '';
+                    }
 
-                            const rpcUrl = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl='
-                                + encodeURIComponent(blParam) + '&f.sid=' + encodeURIComponent(fSid)
-                                + '&hl=ar&_reqid=' + reqId + '&rt=c';
+                    function findGeminiParam(key) {
+                        if (window.WIZ_global_data && window.WIZ_global_data[key]) {
+                            return String(window.WIZ_global_data[key]);
+                        }
+                        const html = document.documentElement ? document.documentElement.innerHTML : '';
+                        const re = new RegExp('"' + key + '"\\s*:\\s*"([^"]+)"');
+                        const m = html.match(re);
+                        return m ? m[1] : '';
+                    }
 
-                            const rpcResp = await fetch(rpcUrl, {
-                                method: 'POST',
-                                credentials: 'include',
-                                headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                                body: form.toString()
-                            });
-                            if (rpcResp.ok) {
-                                const rpcText = await rpcResp.text();
-                                const lines = rpcText.split('\n');
-                                let extracted = '';
-                                for (const ln of lines) {
-                                    const tr = ln.trim();
-                                    if (!tr.startsWith('[[')) continue;
-                                    try {
-                                        const outer = JSON.parse(tr);
-                                        for (const item of outer) {
-                                            if (Array.isArray(item) && typeof item[2] === 'string') {
-                                                const parsed = JSON.parse(item[2]);
-                                                if (parsed && Array.isArray(parsed[4]) && parsed[4][0] && Array.isArray(parsed[4][0][1])) {
-                                                    const cand = parsed[4][0][1][0];
-                                                    if (typeof cand === 'string' && cand.trim()) extracted = cand.trim();
-                                                }
-                                            }
+                    // =========================================================================
+                    // DIRECT FAST-PATH FOR GOOGLE GEMINI (Works for BOTH Text-Only AND Images!)
+                    // Bypasses Angular DOM quirks completely using authenticated StreamGenerate RPC!
+                    // =========================================================================
+                    if (isGemini) {
+                        const atToken = findGeminiSnlm0eToken();
+                        if (atToken) {
+                            try {
+                                let uploadedFileUrl = null;
+                                if (imgB64) {
+                                    WhatsAIWebDriver.onProgress('2/4 رفع الصورة مباشرة عبر جلسة Gemini Pro...');
+                                    const bin = atob(imgB64);
+                                    const bytes = new Uint8Array(bin.length);
+                                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                                    const blob = new Blob([bytes], { type: 'image/jpeg' });
+
+                                    const upForm = new FormData();
+                                    upForm.append('file', blob, 'question.jpg');
+
+                                    const upResp = await fetch('https://content-push.googleapis.com/upload', {
+                                        method: 'POST',
+                                        credentials: 'include',
+                                        headers: { 'Push-ID': 'feeds/mcudyrk2a4khkz' },
+                                        body: upForm
+                                    });
+                                    if (upResp.ok) {
+                                        const upTxt = (await upResp.text()).trim();
+                                        if (upTxt.startsWith('/contrib_service/')) {
+                                            uploadedFileUrl = upTxt;
                                         }
-                                    } catch (_) {}
+                                    }
                                 }
-                                if (extracted) {
-                                    WhatsAIWebDriver.onAnswerReady(extracted);
-                                    return;
+
+                                // If either text-only OR image uploaded via content-push succeeded, execute direct StreamGenerate RPC!
+                                if (!imgB64 || uploadedFileUrl) {
+                                    WhatsAIWebDriver.onProgress('3/4 استنتاج الحل مباشرة من خادم Gemini Pro...');
+                                    const blParam = findGeminiParam('cfb2h') || 'boq_assistant-bard-web-server_20261215.05_p0';
+                                    const fSid = findGeminiParam('FdrFJe');
+                                    const reqId = Math.floor(100000 + Math.random() * 800000);
+
+                                    const promptNode = uploadedFileUrl
+                                        ? [promptText, 0, null, [[[uploadedFileUrl, 1], "question.jpg"]]]
+                                        : [promptText, 0, null, [], null, null, 0];
+
+                                    // Maintain conversation context if SAME_CONVERSATION, or empty ["","",""] for NEW_CONVERSATION
+                                    const convState = (!startNewChat && Array.isArray(window.__whatsAiGeminiConvIds))
+                                        ? window.__whatsAiGeminiConvIds
+                                        : ["", "", ""];
+
+                                    const innerReq = JSON.stringify([
+                                        promptNode,
+                                        ["ar"],
+                                        convState,
+                                        null, null, null, [1], 0, [], []
+                                    ]);
+                                    const form = new URLSearchParams();
+                                    form.set('f.req', JSON.stringify([null, innerReq]));
+                                    form.set('at', atToken);
+
+                                    const rpcUrl = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl='
+                                        + encodeURIComponent(blParam)
+                                        + (fSid ? ('&f.sid=' + encodeURIComponent(fSid)) : '')
+                                        + '&hl=ar&_reqid=' + reqId + '&rt=c';
+
+                                    const rpcResp = await fetch(rpcUrl, {
+                                        method: 'POST',
+                                        credentials: 'include',
+                                        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                                        body: form.toString()
+                                    });
+
+                                    if (rpcResp.ok) {
+                                        const rpcText = await rpcResp.text();
+                                        let bestAnswer = '';
+                                        for (const ln of rpcText.split('\n')) {
+                                            const tr = ln.trim();
+                                            if (!tr.startsWith('[[')) continue;
+                                            try {
+                                                const outer = JSON.parse(tr);
+                                                for (const item of outer) {
+                                                    if (Array.isArray(item) && typeof item[2] === 'string') {
+                                                        const parsed = JSON.parse(item[2]);
+                                                        if (parsed && Array.isArray(parsed[1]) && parsed[1][0]) {
+                                                            window.__whatsAiGeminiConvIds = [
+                                                                parsed[1][0] || "",
+                                                                parsed[1][1] || "",
+                                                                (parsed[4] && parsed[4][0] && parsed[4][0][0]) || ""
+                                                            ];
+                                                        }
+                                                        if (parsed && Array.isArray(parsed[4]) && parsed[4][0] && Array.isArray(parsed[4][0][1])) {
+                                                            const cand = parsed[4][0][1][0];
+                                                            if (typeof cand === 'string' && cand.trim()) bestAnswer = cand.trim();
+                                                        }
+                                                    }
+                                                }
+                                            } catch (_) {}
+                                        }
+                                        if (bestAnswer) {
+                                            WhatsAIWebDriver.onAnswerReady(bestAnswer);
+                                            return;
+                                        }
+                                    }
                                 }
+                            } catch (_) {
+                                // Seamlessly continue to Angular Quill UI driver below!
                             }
-                        } catch (_) {
-                            // Fall through seamlessly to trusted UI submission below!
                         }
                     }
 
-                    // Helper to tap any DOM element using REAL Android OS MotionEvent!
+                    // =========================================================================
+                    // UI DRIVER FOR GEMINI (Quill __quill + gem-icon-button.send-button) & CHATGPT
+                    // =========================================================================
                     async function trustedTapElement(el) {
                         if (!el) return false;
                         el.scrollIntoView({ block: 'center', inline: 'center' });
-                        await sleep(80);
+                        await sleep(70);
                         const rect = el.getBoundingClientRect();
                         if (rect.width > 0 && rect.height > 0) {
-                            const cx = rect.left + rect.width / 2;
-                            const cy = rect.top + rect.height / 2;
-                            WhatsAIWebDriver.nativeTap(cx, cy);
-                            await sleep(120);
+                            WhatsAIWebDriver.nativeTap(rect.left + rect.width / 2, rect.top + rect.height / 2);
+                            await sleep(110);
                         }
                         try { el.click(); } catch (_) {}
                         return true;
                     }
 
-                    // Dismiss any modal popups
-                    const closeBtn = document.querySelector('button[data-testid="close-button"], button[aria-label="Close"]');
-                    if (closeBtn) { await trustedTapElement(closeBtn); await sleep(200); }
+                    // Optional: Click "New Chat" button if startNewChat requested in UI
+                    if (startNewChat) {
+                        const newChatBtn = isGemini
+                            ? document.querySelector('a[href="/app"], button[aria-label*="New chat"], button[aria-label*="محادثة جديدة"], [data-test-id="new-chat-button"]')
+                            : document.querySelector('a[href="/"], button[data-testid="create-new-chat-button"], button[aria-label*="New chat"]');
+                        if (newChatBtn) {
+                            await trustedTapElement(newChatBtn);
+                            await sleep(900);
+                        }
+                    }
 
-                    // Locate Composer Input
                     const findEditor = () => {
                         if (isGemini) {
-                            return document.querySelector('rich-textarea div[contenteditable="true"]')
+                            return document.querySelector('rich-textarea div.ql-editor')
                                 || document.querySelector('div.ql-editor[contenteditable="true"]')
+                                || document.querySelector('rich-textarea [contenteditable="true"]')
                                 || document.querySelector('div[contenteditable="true"][role="textbox"]')
-                                || document.querySelector('[contenteditable="true"]')
-                                || document.querySelector('textarea');
+                                || document.querySelector('[contenteditable="true"]');
                         } else {
                             return document.querySelector('#prompt-textarea')
                                 || document.querySelector('div[contenteditable="true"][id="prompt-textarea"]')
@@ -778,7 +816,7 @@ object DirectSubscriptionWebEngine {
                     };
 
                     let editor = null;
-                    for (let i = 0; i < 16; i++) {
+                    for (let i = 0; i < 18; i++) {
                         editor = findEditor();
                         if (editor) break;
                         await sleep(450);
@@ -786,7 +824,7 @@ object DirectSubscriptionWebEngine {
 
                     if (!editor) {
                         WhatsAIWebDriver.onSessionError(
-                            'لم تظهر خانة الكتابة في ' + (isGemini ? 'Gemini' : 'ChatGPT') +
+                            'لم تظهر خانة المحادثة في ' + (isGemini ? 'Gemini' : 'ChatGPT') +
                             ' — افتح تبويب (الدردشة) واضغط (👁 معاينة الجلسة) لتسجيل الدخول.'
                         );
                         return;
@@ -812,147 +850,145 @@ object DirectSubscriptionWebEngine {
                         : '';
                     const baselineUserCount = getUserNodesCount();
 
-                    // Real tap on editor so React/Angular activates focus state
                     await trustedTapElement(editor);
                     editor.focus();
 
-                    // Attach Image if provided
-                    if (imgB64) {
-                        WhatsAIWebDriver.onProgress('2/4 جاري إرفاق الصورة في المحادثة...');
-                        try {
-                            const bin = atob(imgB64);
-                            const bytes = new Uint8Array(bin.length);
-                            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                            const blob = new Blob([bytes], { type: 'image/jpeg' });
-                            const file = new File([blob], 'question.jpg', { type: 'image/jpeg' });
-                            const dt = new DataTransfer();
-                            dt.items.add(file);
-
-                            editor.dispatchEvent(new ClipboardEvent('paste', {
-                                bubbles: true,
-                                cancelable: true,
-                                clipboardData: dt
-                            }));
-
-                            if (!isGemini) {
-                                const fInput = document.querySelector('input[type="file"]');
-                                if (fInput) {
-                                    try {
-                                        fInput.files = dt.files;
-                                        fInput.dispatchEvent(new Event('change', { bubbles: true }));
-                                    } catch (_) {}
-                                }
-                            }
-                            await sleep(2000);
-                        } catch (_) {}
+                    // Step A: Clear previous draft safely via Gemini's internal Quill instance (`richTextarea.__quill`)
+                    const richHost = isGemini ? document.querySelector('rich-textarea') : null;
+                    const quill = (richHost && richHost.__quill) || editor.__quill || null;
+                    if (quill && typeof quill.setText === 'function') {
+                        quill.setText('');
                     }
 
-                    // Insert Prompt Text cleanly
-                    WhatsAIWebDriver.onProgress('3/4 جاري كتابة السؤال ونقر زر الإرسال...');
+                    // Step B: Attach Image if present + Check for Daily Image Upload Limits!
+                    if (imgB64) {
+                        WhatsAIWebDriver.onProgress('2/4 جاري إرفاق الصورة وفحص حد الرفع اليومي...');
+                        const bin = atob(imgB64);
+                        const bytes = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                        const blob = new Blob([bytes], { type: 'image/jpeg' });
+                        const file = new File([blob], 'question.jpg', { type: 'image/jpeg' });
+                        const dt = new DataTransfer();
+                        dt.items.add(file);
+
+                        editor.dispatchEvent(new ClipboardEvent('paste', {
+                            bubbles: true,
+                            cancelable: true,
+                            clipboardData: dt
+                        }));
+
+                        if (!isGemini) {
+                            const fInput = document.querySelector('input[type="file"]');
+                            if (fInput) {
+                                try {
+                                    fInput.files = dt.files;
+                                    fInput.dispatchEvent(new Event('change', { bubbles: true }));
+                                } catch (_) {}
+                            }
+                        }
+
+                        // Wait for image upload spinner to complete (critical on Gemini & ChatGPT!)
+                        for (let u = 0; u < 16; u++) {
+                            await sleep(500);
+                            const pageAlert = (document.body && document.body.innerText) || '';
+                            if (/upload limit|file upload limit|image limit|reached your limit for file|وصلت إلى الحد الأقصى|تجاوزت الحد|غير قادر على رفع/i.test(pageAlert)) {
+                                WhatsAIWebDriver.onImageLimitReached('وصل الحساب للحد اليومي لرفع الصور في الموقع');
+                                return;
+                            }
+                            const uploadingSpinner = isGemini
+                                ? document.querySelector('mat-progress-spinner, .upload-spinner, [aria-label*="Uploading"]')
+                                : document.querySelector('[aria-label*="Uploading"], .animate-spin');
+                            if (!uploadingSpinner && u >= 3) break;
+                        }
+                    }
+
+                    // Step C: Write Prompt into Gemini Quill (`__quill`) / ChatGPT Lexical (`#prompt-textarea`)
+                    WhatsAIWebDriver.onProgress('3/4 كتابة السؤال وإرساله...');
                     editor = findEditor() || editor;
                     editor.focus();
 
-                    if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+                    if (isGemini && quill && typeof quill.setText === 'function') {
+                        // Direct Quill API updates Angular's FormControl 100% reliably!
+                        quill.setText(promptText);
+                        quill.setSelection(promptText.length, 0);
+                        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
+                    } else if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
                         const proto = window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : Object.getPrototypeOf(editor);
                         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
                         if (setter) setter.call(editor, promptText);
                         else editor.value = promptText;
                         editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
-                        editor.dispatchEvent(new Event('change', { bubbles: true }));
                     } else {
-                        // Clear old leftover draft text without touching uploaded file chips
-                        const sel = window.getSelection();
-                        const range = document.createRange();
-                        range.selectNodeContents(editor);
-                        sel.removeAllRanges();
-                        sel.addRange(range);
+                        // Paste as plain text ClipboardEvent (updates both Quill & Lexical internal state!)
+                        let pastedOk = false;
+                        try {
+                            const textDt = new DataTransfer();
+                            textDt.setData('text/plain', promptText);
+                            editor.dispatchEvent(new ClipboardEvent('paste', {
+                                bubbles: true,
+                                cancelable: true,
+                                clipboardData: textDt
+                            }));
+                            await sleep(200);
+                            pastedOk = (editor.innerText || '').trim().length > 3;
+                        } catch (_) {}
 
-                        let inserted = document.execCommand('insertText', false, promptText);
-                        if (!inserted || !(editor.innerText || '').trim()) {
-                            // Direct DataTransfer paste of plain text works 100% on ProseMirror & Quill!
-                            try {
-                                const textDt = new DataTransfer();
-                                textDt.setData('text/plain', promptText);
-                                editor.dispatchEvent(new ClipboardEvent('paste', {
-                                    bubbles: true,
-                                    cancelable: true,
-                                    clipboardData: textDt
-                                }));
-                            } catch (_) {}
-                        }
-                        if (!(editor.innerText || '').trim()) {
-                            const p = editor.querySelector('p') || editor;
-                            p.textContent = promptText;
-                            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
+                        if (!pastedOk) {
+                            document.execCommand('selectAll', false, null);
+                            document.execCommand('insertText', false, promptText);
                         }
                     }
 
-                    await sleep(500);
+                    await sleep(550);
 
-                    // Find Send Button across ALL Gemini & ChatGPT 2026 Desktop/Mobile layouts
-                    const findSendButton = () => {
+                    // Step D: Click BOTH `<gem-icon-button.send-button>` host AND inner `<button>` on Gemini!
+                    const triggerSend = async () => {
                         if (isGemini) {
-                            return document.querySelector('button.send-button:not([disabled])')
-                                || document.querySelector('button[aria-label="Send message"]:not([disabled])')
-                                || document.querySelector('button[aria-label*="Send"]:not([disabled])')
-                                || document.querySelector('button[aria-label*="إرسال"]:not([disabled])')
-                                || document.querySelector('.send-button-container button:not([disabled])')
-                                || Array.from(document.querySelectorAll('button')).find(b => {
-                                    const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.className || '')).toLowerCase();
-                                    return (lbl.includes('send') || lbl.includes('إرسال')) && !b.disabled;
-                                });
+                            const gemHost = document.querySelector('gem-icon-button.send-button')
+                                || document.querySelector('.send-button-container');
+                            const innerBtn = document.querySelector('button.send-button:not([aria-disabled="true"])')
+                                || document.querySelector('gem-icon-button.send-button button')
+                                || document.querySelector('button[aria-label="Send message"]')
+                                || document.querySelector('button[aria-label*="Send"]')
+                                || document.querySelector('button[aria-label*="إرسال"]');
+
+                            if (gemHost) await trustedTapElement(gemHost);
+                            if (innerBtn) await trustedTapElement(innerBtn);
+                            if (!gemHost && !innerBtn) WhatsAIWebDriver.nativePressEnter();
                         } else {
-                            return document.querySelector('button#composer-submit-button:not([disabled])')
+                            const btn = document.querySelector('button#composer-submit-button:not([disabled])')
                                 || document.querySelector('button[data-testid="send-button"]:not([disabled])')
                                 || document.querySelector('button[aria-label="Send prompt"]:not([disabled])')
                                 || document.querySelector('button[aria-label*="Send"]:not([disabled])')
-                                || document.querySelector('button[aria-label*="إرسال"]:not([disabled])')
-                                || document.querySelector('form button[type="submit"]:not([disabled])');
+                                || document.querySelector('button[aria-label*="إرسال"]:not([disabled])');
+                            if (btn) await trustedTapElement(btn);
+                            else WhatsAIWebDriver.nativePressEnter();
                         }
                     };
 
-                    let sendBtn = null;
-                    for (let w = 0; w < 10; w++) {
-                        sendBtn = findSendButton();
-                        if (sendBtn) break;
-                        await sleep(350);
-                    }
-
-                    if (sendBtn) {
-                        // REAL Android OS Tap (`isTrusted = true`) + JS click!
-                        await trustedTapElement(sendBtn);
-                    } else {
-                        // Real Android Enter Key press
-                        WhatsAIWebDriver.nativePressEnter();
-                    }
-
-                    // Verify within 3.5s if submission actually launched; if editor still holds text, retry Enter + Form submit!
-                    await sleep(1200);
+                    await triggerSend();
+                    await sleep(1100);
                     if (getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
-                        const retryBtn = findSendButton();
-                        if (retryBtn) {
-                            await trustedTapElement(retryBtn);
-                        } else {
-                            WhatsAIWebDriver.nativePressEnter();
-                        }
+                        // Also dispatch Enter key + second tap
+                        editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                        WhatsAIWebDriver.nativePressEnter();
+                        await sleep(300);
+                        await triggerSend();
                     }
 
-                    WhatsAIWebDriver.onProgress('4/4 جاري استلام الإجابة الحية...');
+                    WhatsAIWebDriver.onProgress('4/4 استلام الإجابة الحية...');
 
-                    // Poll BOTH Network Stream Interceptor (`__whatsAiLatestWireText`) AND Live DOM!
                     let lastCandidate = '';
                     let stableTicks = 0;
 
-                    for (let tick = 0; tick < 75; tick++) {
+                    for (let tick = 0; tick < 80; tick++) {
                         await sleep(600);
 
-                        // 1. Check Network Wire Interceptor first (instant & immune to CSS changes!)
                         if (window.__whatsAiWireDone && window.__whatsAiLatestWireText.trim().length > 0) {
                             WhatsAIWebDriver.onAnswerReady(window.__whatsAiLatestWireText.trim());
                             return;
                         }
 
-                        // 2. Check Live DOM Assistant Messages
                         const nodes = getAssistantNodes();
                         let domText = '';
                         if (nodes.length > 0) {
@@ -964,11 +1000,15 @@ object DirectSubscriptionWebEngine {
 
                         const currentBest = domText || (window.__whatsAiLatestWireText || '').trim();
                         if (!currentBest) {
-                            // Fast-fail after 15 seconds if neither user turn nor wire stream started at all!
-                            if (tick === 25 && getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
+                            if (tick === 28 && getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
+                                if (imgB64) {
+                                    // If image blocked submission, trigger automatic text-only fallback!
+                                    WhatsAIWebDriver.onImageLimitReached('توقف النموذج مؤقتاً عن قبول رفع الصورة — سيتم التحويل للنص تلقائياً');
+                                    return;
+                                }
                                 WhatsAIWebDriver.onSessionError(
                                     'تعذر إرسال الرسالة تلقائياً في ' + (isGemini ? 'Gemini' : 'ChatGPT') +
-                                    ' — افتح تبويب (الدردشة) واضغط زر (👁 معاينة الجلسة الحية) لترى حالة الصفحة مباشرة.'
+                                    ' — افتح تبويب (الدردشة) واضغط (👁 معاينة الجلسة) للتأكد من تسجيل الدخول.'
                                 );
                                 return;
                             }
@@ -994,10 +1034,10 @@ object DirectSubscriptionWebEngine {
                     if (lastCandidate) {
                         WhatsAIWebDriver.onAnswerReady(lastCandidate);
                     } else {
-                        WhatsAIWebDriver.onSessionError('انتهت مهلة انتظار الرد — اضغط (👁 معاينة الجلسة الحية) في تبويب الدردشة للتأكد من الجلسة.');
+                        WhatsAIWebDriver.onSessionError('انتهت مهلة انتظار الرد — تأكد من اتصال الإنترنت وتسجيل الدخول.');
                     }
                 } catch (e) {
-                    WhatsAIWebDriver.onSessionError('خطأ أثناء الاتصال بالجلسة: ' + (e && e.message ? e.message : String(e)));
+                    WhatsAIWebDriver.onSessionError('خطأ جلسة الويب: ' + (e && e.message ? e.message : String(e)));
                 }
             })();
         """.trimIndent()
@@ -1005,9 +1045,6 @@ object DirectSubscriptionWebEngine {
         webView.evaluateJavascript(js, null)
     }
 
-    /**
-     * Live scrapes ALL models available on the user's logged-in ChatGPT Plus / Gemini Pro account.
-     */
     private fun injectLiveModelDiscoveryScript(webView: WebView, isGemini: Boolean) {
         val js = """
             (async function() {
@@ -1077,7 +1114,7 @@ object DirectSubscriptionWebEngine {
                             const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
                             return t.includes('gemini') || t.includes('pro') || t.includes('flash')
                                 || t.includes('neon') || t.includes('helium') || t.includes('hydrogen')
-                                || t.includes('thinking') || t.includes('model') || t.includes('النموذج');
+                                || t.includes('carbon') || t.includes('thinking') || t.includes('model') || t.includes('النموذج');
                         });
 
                         if (pickerBtn) {

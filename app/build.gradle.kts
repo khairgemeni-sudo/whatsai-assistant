@@ -12,8 +12,8 @@ android {
         applicationId = "com.whatsai.assistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.3.0"
+        versionCode = 7
+        versionName = "2.4.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -71,6 +71,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.play.services)
     implementation(libs.okhttp)
     implementation(libs.mlkit.text.recognition)
+    implementation(libs.tesseract4android)
 
     debugImplementation(libs.androidx.ui.tooling)
 }

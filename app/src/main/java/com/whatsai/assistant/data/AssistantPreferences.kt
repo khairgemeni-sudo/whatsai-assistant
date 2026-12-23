@@ -15,19 +15,16 @@ private val Context.dataStore by preferencesDataStore(name = "whatsai_v2_setting
 data class AssistantSettings(
     val isEnabled: Boolean = false,
     val displayMode: DisplayMode = DisplayMode.BOTH,
-    val monitorAllGalleryImages: Boolean = true, // Camera + Gallery + WhatsApp + Screenshots added after activation
-    val systemPrompt: String = "أنت خبير ذكي لحل الأسئلة وتحليل الصور. افحص الصورة بدقة: إذا كانت تحتوي على سؤال أو تمرين أو اختبار، استخرج نص السؤال بوضوح وأعطِ الإجابة الصحيحة الدقيقة والمباشرة.",
+    val imageSendStrategy: ImageSendStrategy = ImageSendStrategy.AUTO_SMART,
+    val conversationThreadMode: ConversationThreadMode = ConversationThreadMode.SAME_CONVERSATION,
+    val monitorAllGalleryImages: Boolean = true,
+    val systemPrompt: String = "أنت خبير ذكي لحل الأسئلة والاختبارات. استخرج السؤال بدقة كاملة (مع الخيارات إن وجدت) وأعطِ الإجابة الصحيحة المباشرة والواضحة.",
     val agents: List<AiAgentProfile> = AiAgentProfile.defaultBuiltInAgents(),
     val activeChatAgentId: String = "builtin_gemini"
 ) {
-    /**
-     * Returns all agents enabled by the user for answering incoming images (e.g., Gemini alone,
-     * OpenAI alone, BOTH Gemini + OpenAI together, or any custom provider added by URL + Key).
-     */
     fun activeImageAgents(): List<AiAgentProfile> {
         val selected = agents.filter { it.isActiveForImages && it.isReady() }
         if (selected.isNotEmpty()) return selected
-        // Fallback to any ready agent if none explicitly checked
         return agents.filter { it.isReady() }.take(1)
     }
 }
@@ -37,6 +34,8 @@ class AssistantPreferences(private val context: Context) {
     companion object {
         private val KEY_ENABLED = booleanPreferencesKey("assistant_enabled")
         private val KEY_DISPLAY_MODE = stringPreferencesKey("display_mode")
+        private val KEY_IMAGE_STRATEGY = stringPreferencesKey("image_send_strategy")
+        private val KEY_THREAD_MODE = stringPreferencesKey("conversation_thread_mode")
         private val KEY_MONITOR_ALL = booleanPreferencesKey("monitor_all_gallery_images")
         private val KEY_SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
         private val KEY_AGENTS_JSON = stringPreferencesKey("agents_json_v2")
@@ -45,15 +44,21 @@ class AssistantPreferences(private val context: Context) {
 
     val settingsFlow: Flow<AssistantSettings> = context.dataStore.data.map { prefs ->
         val modeStr = prefs[KEY_DISPLAY_MODE] ?: DisplayMode.BOTH.name
+        val strategyStr = prefs[KEY_IMAGE_STRATEGY] ?: ImageSendStrategy.AUTO_SMART.name
+        val threadStr = prefs[KEY_THREAD_MODE] ?: ConversationThreadMode.SAME_CONVERSATION.name
         val agentsJson = prefs[KEY_AGENTS_JSON]
         val parsedAgents = parseAgents(agentsJson)
 
         AssistantSettings(
             isEnabled = prefs[KEY_ENABLED] ?: false,
             displayMode = runCatching { DisplayMode.valueOf(modeStr) }.getOrDefault(DisplayMode.BOTH),
+            imageSendStrategy = runCatching { ImageSendStrategy.valueOf(strategyStr) }
+                .getOrDefault(ImageSendStrategy.AUTO_SMART),
+            conversationThreadMode = runCatching { ConversationThreadMode.valueOf(threadStr) }
+                .getOrDefault(ConversationThreadMode.SAME_CONVERSATION),
             monitorAllGalleryImages = prefs[KEY_MONITOR_ALL] ?: true,
             systemPrompt = prefs[KEY_SYSTEM_PROMPT]
-                ?: "أنت خبير ذكي لحل الأسئلة وتحليل الصور. افحص الصورة بدقة: إذا كانت تحتوي على سؤال أو تمرين أو اختبار، استخرج نص السؤال بوضوح وأعطِ الإجابة الصحيحة الدقيقة والمباشرة.",
+                ?: "أنت خبير ذكي لحل الأسئلة والاختبارات. استخرج السؤال بدقة كاملة (مع الخيارات إن وجدت) وأعطِ الإجابة الصحيحة المباشرة والواضحة.",
             agents = parsedAgents,
             activeChatAgentId = prefs[KEY_CHAT_AGENT_ID] ?: parsedAgents.firstOrNull()?.id.orEmpty()
         )
@@ -67,6 +72,14 @@ class AssistantPreferences(private val context: Context) {
 
     suspend fun setDisplayMode(mode: DisplayMode) {
         context.dataStore.edit { it[KEY_DISPLAY_MODE] = mode.name }
+    }
+
+    suspend fun setImageSendStrategy(strategy: ImageSendStrategy) {
+        context.dataStore.edit { it[KEY_IMAGE_STRATEGY] = strategy.name }
+    }
+
+    suspend fun setConversationThreadMode(mode: ConversationThreadMode) {
+        context.dataStore.edit { it[KEY_THREAD_MODE] = mode.name }
     }
 
     suspend fun setMonitorAllGalleryImages(monitorAll: Boolean) {
@@ -126,11 +139,53 @@ class AssistantPreferences(private val context: Context) {
         }
     }
 
+    /**
+     * Increments daily image counter for [agentId] and returns the updated [AiAgentProfile]
+     * so we can proactively warn the user when approaching or hitting the daily image limit!
+     */
+    suspend fun recordImageSent(agentId: String): AiAgentProfile? {
+        var updatedProfile: AiAgentProfile? = null
+        context.dataStore.edit { prefs ->
+            val updated = parseAgents(prefs[KEY_AGENTS_JSON]).map { agent ->
+                if (agent.id == agentId) {
+                    val clean = agent.normalizedForToday()
+                    val next = clean.copy(imagesSentToday = clean.imagesSentToday + 1)
+                    updatedProfile = next
+                    next
+                } else {
+                    agent.normalizedForToday()
+                }
+            }
+            prefs[KEY_AGENTS_JSON] = encodeAgents(updated)
+        }
+        return updatedProfile
+    }
+
+    /**
+     * Marks that [agentId] stopped accepting image uploads today (e.g., provider rate limit or vision quota exhausted),
+     * automatically switching it to Text-OCR mode for the rest of the day!
+     */
+    suspend fun markAgentImageUploadBlocked(agentId: String, blocked: Boolean = true) {
+        context.dataStore.edit { prefs ->
+            val updated = parseAgents(prefs[KEY_AGENTS_JSON]).map { agent ->
+                if (agent.id == agentId) {
+                    agent.normalizedForToday().copy(imageUploadBlockedToday = blocked)
+                } else agent
+            }
+            prefs[KEY_AGENTS_JSON] = encodeAgents(updated)
+        }
+    }
+
     suspend fun resetTodayTokens(agentId: String) {
         context.dataStore.edit { prefs ->
             val updated = parseAgents(prefs[KEY_AGENTS_JSON]).map { agent ->
                 if (agent.id == agentId) {
-                    agent.copy(tokensUsedToday = 0L, lastUsageDate = AiAgentProfile.todayDateKey())
+                    agent.copy(
+                        tokensUsedToday = 0L,
+                        imagesSentToday = 0,
+                        imageUploadBlockedToday = false,
+                        lastUsageDate = AiAgentProfile.todayDateKey()
+                    )
                 } else agent
             }
             prefs[KEY_AGENTS_JSON] = encodeAgents(updated)

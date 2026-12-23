@@ -356,6 +356,7 @@ private fun AgentProfileCard(
     var baseUrl by remember(agent.baseUrl) { mutableStateOf(agent.baseUrl) }
     var apiKey by remember(agent.apiKeyOrToken) { mutableStateOf(agent.apiKeyOrToken) }
     var dailyLimitText by remember(agent.dailyTokenLimit) { mutableStateOf(agent.dailyTokenLimit.toString()) }
+    var dailyImageLimitText by remember(agent.dailyImageLimit) { mutableStateOf(agent.dailyImageLimit.toString()) }
     var selectedModel by remember(agent.selectedModel) { mutableStateOf(agent.selectedModel) }
     var modelsList by remember(agent.availableModels) { mutableStateOf(agent.availableModels) }
     var tierBadge by remember(agent.subscriptionTier) { mutableStateOf(agent.subscriptionTier) }
@@ -364,17 +365,18 @@ private fun AgentProfileCard(
 
     val cleanAgent = agent.normalizedForToday()
     val ratio = cleanAgent.usageRatio()
+    val imgRatio = cleanAgent.imageUsageRatio()
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         modifier = Modifier
             .fillMaxWidth()
             .border(
-                width = 1.dp,
+                width = 1.2.dp,
                 color = if (agent.isActiveForImages && agent.isReady()) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(18.dp)
+                else MaterialTheme.colorScheme.outline,
+                shape = RoundedCornerShape(20.dp)
             )
     ) {
         Column(
@@ -422,14 +424,14 @@ private fun AgentProfileCard(
                 }
             }
 
-            // Token Usage Progress Bar & Daily Ceiling for THIS agent
+            // Dual Progress Bars: 1) Daily Token Usage + 2) Daily Image Upload Limit & Advance Warning!
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
                     .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -437,7 +439,7 @@ private fun AgentProfileCard(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "استهلاك التوكن اليوم: ${numFmt.format(cleanAgent.tokensUsedToday)} / ${numFmt.format(cleanAgent.dailyTokenLimit)}",
+                        text = "⚡ التوكن اليومي: ${numFmt.format(cleanAgent.tokensUsedToday)} / ${numFmt.format(cleanAgent.dailyTokenLimit)}",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -449,12 +451,53 @@ private fun AgentProfileCard(
                     progress = { ratio },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(8.dp)
+                        .height(7.dp)
                         .clip(RoundedCornerShape(4.dp)),
                     color = when {
-                        ratio >= 0.9f -> Color(0xFFFF5252)
-                        ratio >= 0.7f -> Color(0xFFFFB74D)
+                        ratio >= 0.9f -> Color(0xFFF43F5E)
+                        ratio >= 0.7f -> Color(0xFFF59E0B)
                         else -> MaterialTheme.colorScheme.primary
+                    },
+                    trackColor = MaterialTheme.colorScheme.surface
+                )
+
+                // Daily Image Upload Counter & Warning Bar
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "🖼 الصور المرسلة اليوم: ${cleanAgent.imagesSentToday} / ${cleanAgent.dailyImageLimit}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (cleanAgent.hasReachedImageLimit()) Color(0xFFF43F5E)
+                        else if (cleanAgent.isNearImageLimit()) Color(0xFFF59E0B)
+                        else MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
+                        text = when {
+                            cleanAgent.imageUploadBlockedToday -> "⚠️ محوّل تلقائياً للنص"
+                            cleanAgent.hasReachedImageLimit() -> "🔔 انتهى حد الصور (يرسل نصاً)"
+                            cleanAgent.isNearImageLimit() -> "⏳ متبقي ${cleanAgent.remainingImagesToday()} صور"
+                            else -> "متاح (${cleanAgent.remainingImagesToday()} متبقية)"
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (cleanAgent.hasReachedImageLimit()) Color(0xFFF43F5E)
+                        else if (cleanAgent.isNearImageLimit()) Color(0xFFF59E0B)
+                        else MaterialTheme.colorScheme.secondary
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { imgRatio },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(7.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = when {
+                        cleanAgent.hasReachedImageLimit() -> Color(0xFFF43F5E)
+                        cleanAgent.isNearImageLimit() -> Color(0xFFF59E0B)
+                        else -> MaterialTheme.colorScheme.secondary
                     },
                     trackColor = MaterialTheme.colorScheme.surface
                 )
@@ -489,7 +532,6 @@ private fun AgentProfileCard(
             }
 
             if (authMode == AuthMode.WEB_SUBSCRIPTION) {
-                // ZERO-KEY DIRECT SUBSCRIPTION UI! No API Key fields at all!
                 Button(
                     onClick = onOpenDirectSubscriptionLogin,
                     modifier = Modifier.fillMaxWidth(),
@@ -605,27 +647,42 @@ private fun AgentProfileCard(
                     }
                 }
 
-                OutlinedTextField(
-                    value = dailyLimitText,
-                    onValueChange = { dailyLimitText = it.filter { ch -> ch.isDigit() } },
-                    label = { Text("السقف اليومي التقديري للتوكن") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
-                )
+                ) {
+                    OutlinedTextField(
+                        value = dailyLimitText,
+                        onValueChange = { dailyLimitText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("سقف التوكن اليومي") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = dailyImageLimitText,
+                        onValueChange = { dailyImageLimitText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("سقف الصور اليومي") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
                 OutlinedButton(
                     onClick = {
                         onSaveAgent(
                             agent.copy(
                                 selectedModel = selectedModel,
-                                dailyTokenLimit = dailyLimitText.toLongOrNull() ?: agent.dailyTokenLimit
+                                dailyTokenLimit = dailyLimitText.toLongOrNull() ?: agent.dailyTokenLimit,
+                                dailyImageLimit = dailyImageLimitText.toIntOrNull() ?: agent.dailyImageLimit,
+                                imageUploadBlockedToday = false
                             )
                         )
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("حفظ السقف اليومي")
+                    Text("حفظ السقف اليومي للتوكن والصور")
                 }
             } else {
                 // External Website API Mode (URL + API Key + Auto Fetch Models)

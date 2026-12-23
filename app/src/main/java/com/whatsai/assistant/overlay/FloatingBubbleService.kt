@@ -147,51 +147,56 @@ class FloatingBubbleService : Service() {
             gravity = Gravity.END
         }
 
-        // 1. Compact Floating Bubble Badge
+        // 1. Modern Gradient Pill Floating Badge
         val badge = TextView(this).apply {
-            text = "💡 AI"
+            text = "✨ WhatsAI"
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = GradientDrawable().apply {
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#059669"), Color.parseColor("#0891B2"))
+            ).apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(28).toFloat()
-                setColor(Color.parseColor("#075E54"))
-                setStroke(dp(2), Color.parseColor("#25D366"))
+                cornerRadius = dp(30).toFloat()
+                setStroke(dp(2), Color.parseColor("#34D399"))
             }
-            elevation = dp(8).toFloat()
+            elevation = dp(12).toFloat()
         }
 
-        // 2. Expanded Answer Card right over WhatsApp
+        // 2. Royal Midnight Glass Answer Card right over WhatsApp
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = GradientDrawable().apply {
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#F5101924"), Color.parseColor("#F5070D14"))
+            ).apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#111B21"))
-                setStroke(dp(1), Color.parseColor("#25D366"))
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), Color.parseColor("#34D399"))
             }
-            elevation = dp(10).toFloat()
-            layoutParams = LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            elevation = dp(14).toFloat()
+            layoutParams = LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
             }
         }
 
         val title = TextView(this).apply {
-            text = "💡 إجابة الذكاء الاصطناعي"
-            setTextColor(Color.parseColor("#25D366"))
-            textSize = 14f
+            text = "✨ الإجابة الذكية الفورية"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
         }
 
         val body = TextView(this).apply {
-            setTextColor(Color.parseColor("#E9EDEF"))
+            setTextColor(Color.parseColor("#F1F5F9"))
             textSize = 14f
-            maxLines = 9
+            setLineSpacing(dp(3).toFloat(), 1.08f)
+            maxLines = 12
             movementMethod = ScrollingMovementMethod()
-            setPadding(0, dp(8), 0, dp(12))
+            setPadding(0, dp(10), 0, dp(14))
         }
 
         val actionsRow = LinearLayout(this).apply {
@@ -199,19 +204,19 @@ class FloatingBubbleService : Service() {
             gravity = Gravity.END
         }
 
-        val copyBtn = createActionChip("📋 نسخ", "#25D366", "#111B21") {
+        val copyBtn = createActionChip("📋 نسخ الحل", "#10B981", "#022C22") {
             if (latestAnswer.isNotBlank()) {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("WhatsAI Answer", latestAnswer))
-                Toast.makeText(this, "تم نسخ الإجابة للصقها في واتساب", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "تم نسخ الحل للصقه في واتساب", Toast.LENGTH_SHORT).show()
             }
         }
 
-        val minimizeBtn = createActionChip("تصغير", "#202C33", "#E9EDEF") {
+        val minimizeBtn = createActionChip("تصغير", "#182433", "#E2E8F0") {
             setExpanded(false)
         }
 
-        val closeBtn = createActionChip("✕ إغلاق", "#3B1E22", "#FF8A80") {
+        val closeBtn = createActionChip("✕ إغلاق", "#3A1520", "#FDA4AF") {
             removeOverlay()
             stopSelf()
         }

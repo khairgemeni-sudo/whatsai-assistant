@@ -8,6 +8,7 @@ import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AuthMode
 import com.whatsai.assistant.data.ChatMessageItem
 import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
+import com.whatsai.assistant.websession.ImageUploadLimitReachedException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -30,7 +31,10 @@ data class StructuredImageQaResult(
     val isQuestionFound: Boolean,
     val extractedQuestion: String,
     val correctAnswer: String,
-    val tokensUsed: Int
+    val tokensUsed: Int,
+    val sentAsImage: Boolean = true,
+    val imageRejectedByModel: Boolean = false,
+    val modeNotice: String = ""
 )
 
 data class ChatCompletionResult(
@@ -265,10 +269,9 @@ class CustomAiClient {
     }
 
     /**
-     * Analyzes an incoming image using a specific [AiAgentProfile]:
-     * - When `agent.authMode == AuthMode.WEB_SUBSCRIPTION`, runs directly through your logged-in
-     *   Gemini Pro (`gemini.google.com`) or ChatGPT Plus (`chatgpt.com`) web subscription with ZERO API keys and ZERO extra cost!
-     * - When `agent.authMode == AuthMode.API_KEY`, calls the custom external provider endpoint.
+     * Analyzes an incoming question via either Direct Image upload OR Extracted Text-Only (`sendImageDirectly = false`),
+     * and if the model rejects image upload / reaches daily image limit, automatically retries as Text-Only in the
+     * user's preferred `startNewConversation` thread mode and flags `imageRejectedByModel = true` so the user is alerted!
      */
     suspend fun analyzeImageForQa(
         context: Context,
@@ -276,62 +279,143 @@ class CustomAiClient {
         ocrHintText: String,
         imageSourceLabel: String,
         systemPrompt: String,
-        agent: AiAgentProfile
+        agent: AiAgentProfile,
+        sendImageDirectly: Boolean = true,
+        startNewConversation: Boolean = false
     ): Result<StructuredImageQaResult> = withContext(Dispatchers.IO) {
         runCatching {
             if (!agent.isReady()) {
                 throw IllegalStateException("يرجى تسجيل الدخول لاشتراكك في (${agent.name}) من تبويب الوكلاء أولاً.")
             }
 
-            val structuredInstruction = buildString {
-                appendLine(systemPrompt)
-                appendLine()
-                appendLine("مصدر الصورة: $imageSourceLabel")
-                if (ocrHintText.isNotBlank()) {
-                    appendLine("نص OCR المستخرج من الصورة: $ocrHintText")
-                }
-                appendLine()
-                appendLine("المطلوب: افحص الصورة بدقة. إذا كانت تحتوي على سؤال أو مسألة أو اختيار من متعدد، استخرج نص السؤال وأعطِ الإجابة الصحيحة الدقيقة.")
-                appendLine("أجب بصيغة JSON فقط بدون شرح خارجي كالتالي:")
-                appendLine("""{"has_question": true, "question": "نص السؤال", "correct_answer": "الإجابة الصحيحة"}""")
-                appendLine("""وإذا لم تحتوِ الصورة على سؤال أرجع: {"has_question": false, "question": "", "correct_answer": ""}""")
-            }
-
             val isGemini = agent.protocol == AgentProtocol.GEMINI ||
                 agent.baseUrl.contains("gemini.google.com", ignoreCase = true) ||
                 agent.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
 
-            val (rawText, usedTokens) = if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
-                val webAnswer = DirectSubscriptionWebEngine.askDirectWebSubscription(
-                    context = context,
-                    isGemini = isGemini,
-                    promptText = structuredInstruction,
-                    selectedModel = agent.selectedModel,
-                    bitmap = bitmap
-                ).getOrThrow()
-                webAnswer to (estimateTokens(structuredInstruction + webAnswer) + 250)
-            } else {
-                val base64Jpeg = encodeBitmapToBase64(bitmap)
-                if (isGemini) {
-                    executeGeminiVisionCall(agent, structuredInstruction, base64Jpeg)
+            fun buildInstruction(isTextOnly: Boolean): String = buildString {
+                appendLine(systemPrompt)
+                appendLine()
+                appendLine("مصدر السؤال: $imageSourceLabel")
+                if (isTextOnly) {
+                    appendLine("النص المستخرج من صورة السؤال عبر OCR:")
+                    appendLine("-------------------------")
+                    appendLine(ocrHintText.ifBlank { "(لم يُعثر على نص مقروء في الصورة)" })
+                    appendLine("-------------------------")
+                    appendLine("المطلوب: نظّف النص أعلاه من أي رموز عشوائية، استخرج نص السؤال والخيارات بوضوح، وأعطِ الإجابة الصحيحة الدقيقة.")
                 } else {
-                    executeOpenAiVisionCall(agent, structuredInstruction, base64Jpeg)
+                    if (ocrHintText.isNotBlank()) {
+                        appendLine("نص OCR المساعد المستخرج من الصورة:")
+                        appendLine(ocrHintText)
+                    }
+                    appendLine("المطلوب: اقرأ السؤال من الصورة المرفقة بدقة، استخرج نص السؤال النظيف (بدون أي أزرار شاشة خارجية)، وأعطِ الإجابة الصحيحة الدقيقة.")
+                }
+                appendLine("أرجع النتيجة بصيغة JSON سليمة فقط هكذا:")
+                appendLine("""{"has_question": true, "question": "نص السؤال النظيف", "correct_answer": "الإجابة الصحيحة"}""")
+                appendLine("""وإذا لم يكن هناك أي سؤال أرجع: {"has_question": false, "question": "", "correct_answer": ""}""")
+            }
+
+            var actuallySentAsImage = sendImageDirectly
+            var rejectedImageUpload = false
+            var notice = ""
+
+            val (rawText, usedTokens) = if (sendImageDirectly) {
+                try {
+                    val prompt = buildInstruction(isTextOnly = false)
+                    if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                        val webAnswer = DirectSubscriptionWebEngine.askDirectWebSubscription(
+                            context = context,
+                            isGemini = isGemini,
+                            promptText = prompt,
+                            selectedModel = agent.selectedModel,
+                            bitmap = bitmap,
+                            startNewConversation = startNewConversation
+                        ).getOrThrow()
+                        webAnswer to (estimateTokens(prompt + webAnswer) + 250)
+                    } else {
+                        val base64Jpeg = encodeBitmapToBase64(bitmap)
+                        if (isGemini) executeGeminiVisionCall(agent, prompt, base64Jpeg)
+                        else executeOpenAiVisionCall(agent, prompt, base64Jpeg)
+                    }
+                } catch (imgErr: Exception) {
+                    val msg = imgErr.message.orEmpty()
+                    val isImageQuotaOrUnsupported = imgErr is ImageUploadLimitReachedException ||
+                        msg.contains("image", ignoreCase = true) ||
+                        msg.contains("upload", ignoreCase = true) ||
+                        msg.contains("limit", ignoreCase = true) ||
+                        msg.contains("429") ||
+                        msg.contains("vision", ignoreCase = true) ||
+                        msg.contains("رفع الصور")
+
+                    if (isImageQuotaOrUnsupported && ocrHintText.isNotBlank()) {
+                        // Automatic Fallback to Extracted Text!
+                        actuallySentAsImage = false
+                        rejectedImageUpload = true
+                        notice = "⚠️ تنبيه: توقف (${agent.name}) عن استقبال الصور أو وصل للحد اليومي — تم التحويل تلقائياً لإرسال النص المستخرج!"
+                        val textPrompt = buildInstruction(isTextOnly = true)
+                        if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                            val webTextAns = DirectSubscriptionWebEngine.askDirectWebSubscription(
+                                context = context,
+                                isGemini = isGemini,
+                                promptText = textPrompt,
+                                selectedModel = agent.selectedModel,
+                                bitmap = null,
+                                startNewConversation = startNewConversation
+                            ).getOrThrow()
+                            webTextAns to estimateTokens(textPrompt + webTextAns)
+                        } else if (isGemini) {
+                            val res = executeGeminiChat(agent, emptyList(), textPrompt, "")
+                            res.replyText to res.tokensUsed
+                        } else {
+                            val res = executeOpenAiChat(agent, emptyList(), textPrompt, "")
+                            res.replyText to res.tokensUsed
+                        }
+                    } else {
+                        throw imgErr
+                    }
+                }
+            } else {
+                // Pure Text-Only Mode (Zero Image Upload!)
+                val textPrompt = buildInstruction(isTextOnly = true)
+                if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                    val webTextAns = DirectSubscriptionWebEngine.askDirectWebSubscription(
+                        context = context,
+                        isGemini = isGemini,
+                        promptText = textPrompt,
+                        selectedModel = agent.selectedModel,
+                        bitmap = null,
+                        startNewConversation = startNewConversation
+                    ).getOrThrow()
+                    webTextAns to estimateTokens(textPrompt + webTextAns)
+                } else if (isGemini) {
+                    val res = executeGeminiChat(agent, emptyList(), textPrompt, "")
+                    res.replyText to res.tokensUsed
+                } else {
+                    val res = executeOpenAiChat(agent, emptyList(), textPrompt, "")
+                    res.replyText to res.tokensUsed
                 }
             }
 
-            parseStructuredQaResponse(rawText, ocrHintText, usedTokens)
+            parseStructuredQaResponse(
+                rawText = rawText,
+                ocrFallback = ocrHintText,
+                tokensUsed = usedTokens,
+                sentAsImage = actuallySentAsImage,
+                imageRejectedByModel = rejectedImageUpload,
+                modeNotice = notice
+            )
         }
     }
 
     /**
-     * Multi-turn Direct Chat with any selected [AiAgentProfile] (supports zero-cost WEB_SUBSCRIPTION & custom API providers)!
+     * Multi-turn Direct Chat with any selected [AiAgentProfile] (supports Same vs New conversation)!
      */
     suspend fun sendChatMessage(
         context: Context,
         agent: AiAgentProfile,
         history: List<ChatMessageItem>,
         userMessage: String,
-        systemPrompt: String
+        systemPrompt: String,
+        startNewConversation: Boolean = false
     ): Result<ChatCompletionResult> = withContext(Dispatchers.IO) {
         runCatching {
             if (!agent.isReady()) {
@@ -348,16 +432,17 @@ class CustomAiClient {
                     isGemini = isGemini,
                     promptText = userMessage,
                     selectedModel = agent.selectedModel,
-                    bitmap = null
+                    bitmap = null,
+                    startNewConversation = startNewConversation
                 ).getOrThrow()
                 ChatCompletionResult(
                     replyText = reply,
                     tokensUsed = estimateTokens(userMessage + reply)
                 )
             } else if (isGemini) {
-                executeGeminiChat(agent, history, userMessage, systemPrompt)
+                executeGeminiChat(agent, if (startNewConversation) emptyList() else history, userMessage, systemPrompt)
             } else {
-                executeOpenAiChat(agent, history, userMessage, systemPrompt)
+                executeOpenAiChat(agent, if (startNewConversation) emptyList() else history, userMessage, systemPrompt)
             }
         }
     }
@@ -609,17 +694,33 @@ class CustomAiClient {
         }
     }
 
+    /**
+     * Ultra-resilient JSON & Regex Q&A Parser:
+     * Handles complete JSON `{...}`, markdown-fenced JSON, AND truncated/missing-brace JSON like:
+     * `has_question":true,"question":"التخطيط: ...","correct_answer":"B. الإعداد المسبق لمواجهة المستقبل."}`
+     * so raw JSON keys NEVER leak into `correctAnswer` and clean AI-extracted questions ALWAYS replace noisy OCR!
+     */
     private fun parseStructuredQaResponse(
         rawText: String,
         ocrFallback: String,
-        tokensUsed: Int
+        tokensUsed: Int,
+        sentAsImage: Boolean = true,
+        imageRejectedByModel: Boolean = false,
+        modeNotice: String = ""
     ): StructuredImageQaResult {
-        val cleaned = rawText
-            .removePrefix("```json")
-            .removePrefix("```JSON")
-            .removePrefix("```")
-            .removeSuffix("```")
+        var cleaned = rawText
+            .replace("```json", "", ignoreCase = true)
+            .replace("```", "")
             .trim()
+
+        // Auto-repair missing opening `{"` or `{` when SSE stream drops the very first token!
+        if (!cleaned.contains('{') && cleaned.contains("has_question") && cleaned.contains("correct_answer")) {
+            cleaned = if (cleaned.startsWith("\"")) "{$cleaned" else "{\"$cleaned"
+        }
+        if (cleaned.contains('{') && !cleaned.endsWith("}") && cleaned.contains("correct_answer")) {
+            val lastQuote = cleaned.lastIndexOf('"')
+            if (lastQuote > 0) cleaned = "$cleaned}"
+        }
 
         val jsonStart = cleaned.indexOf('{')
         val jsonEnd = cleaned.lastIndexOf('}')
@@ -635,23 +736,51 @@ class CustomAiClient {
                         isQuestionFound = false,
                         extractedQuestion = "",
                         correctAnswer = "",
-                        tokensUsed = tokensUsed
+                        tokensUsed = tokensUsed,
+                        sentAsImage = sentAsImage,
+                        imageRejectedByModel = imageRejectedByModel,
+                        modeNotice = modeNotice
                     )
                 }
                 return StructuredImageQaResult(
                     isQuestionFound = true,
                     extractedQuestion = q.ifBlank { ocrFallback.ifBlank { "سؤال مستخرج من الصورة" } },
                     correctAnswer = ans.ifBlank { cleaned },
-                    tokensUsed = tokensUsed
+                    tokensUsed = tokensUsed,
+                    sentAsImage = sentAsImage,
+                    imageRejectedByModel = imageRejectedByModel,
+                    modeNotice = modeNotice
                 )
             }
+        }
+
+        // Regex fallback for unescaped quotes inside `"question":"..."` / `"correct_answer":"..."`
+        val qRegex = Regex(""""?question"?\s*:\s*"(.*?)"\s*,\s*"?correct_answer"?""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val ansRegex = Regex(""""?correct_answer"?\s*:\s*"(.*?)"\s*\}?\s*$""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+
+        val regexQ = qRegex.find(cleaned)?.groupValues?.getOrNull(1)?.replace("\\\"", "\"")?.replace("\\n", "\n")?.trim()
+        val regexAns = ansRegex.find(cleaned)?.groupValues?.getOrNull(1)?.replace("\\\"", "\"")?.replace("\\n", "\n")?.trim()
+
+        if (!regexAns.isNullOrBlank()) {
+            return StructuredImageQaResult(
+                isQuestionFound = true,
+                extractedQuestion = regexQ?.takeIf { it.isNotBlank() } ?: ocrFallback.ifBlank { "سؤال مستخرج" },
+                correctAnswer = regexAns,
+                tokensUsed = tokensUsed,
+                sentAsImage = sentAsImage,
+                imageRejectedByModel = imageRejectedByModel,
+                modeNotice = modeNotice
+            )
         }
 
         return StructuredImageQaResult(
             isQuestionFound = cleaned.isNotBlank(),
             extractedQuestion = ocrFallback.ifBlank { "سؤال مصور" },
             correctAnswer = cleaned,
-            tokensUsed = tokensUsed
+            tokensUsed = tokensUsed,
+            sentAsImage = sentAsImage,
+            imageRejectedByModel = imageRejectedByModel,
+            modeNotice = modeNotice
         )
     }
 
