@@ -114,8 +114,10 @@ object DirectSubscriptionWebEngine {
     fun attachActivityHost(hostLayout: FrameLayout) {
         activityHostRef = WeakReference(hostLayout)
         Handler(Looper.getMainLooper()).post {
-            geminiWebView?.let { reattachWebViewToBestHost(hostLayout.context, it) }
-            chatGptWebView?.let { reattachWebViewToBestHost(hostLayout.context, it) }
+            val activeWv = geminiWebView ?: chatGptWebView
+            if (activeWv != null) {
+                reattachWebViewToBestHost(hostLayout.context, activeWv)
+            }
         }
     }
 
@@ -228,9 +230,7 @@ object DirectSubscriptionWebEngine {
 
                 withContext(Dispatchers.Main) {
                     val webView = ensureLoadedWebView(appCtx, isGemini, forceNewChat = startNewConversation)
-                    if (webView.parent == null) {
-                        reattachWebViewToBestHost(appCtx, webView)
-                    }
+                    reattachWebViewToBestHost(appCtx, webView)
                     webView.onResume()
                     webView.resumeTimers()
 
@@ -248,7 +248,7 @@ object DirectSubscriptionWebEngine {
                 }
 
                 try {
-                    withTimeout(58_000L) {
+                    withTimeout(45_000L) {
                         deferred.await()
                     }
                 } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
@@ -270,9 +270,7 @@ object DirectSubscriptionWebEngine {
         forceNewChat: Boolean
     ): WebView {
         val wv = getOrCreateWebView(appCtx, isGemini)
-        if (wv.parent == null) {
-            reattachWebViewToBestHost(appCtx, wv)
-        }
+        reattachWebViewToBestHost(appCtx, wv)
         wv.onResume()
         wv.resumeTimers()
 
@@ -291,12 +289,12 @@ object DirectSubscriptionWebEngine {
                     if (url?.contains(expectedHost) == true && !pageLoaded.isCompleted) {
                         Handler(Looper.getMainLooper()).postDelayed({
                             if (!pageLoaded.isCompleted) pageLoaded.complete(Unit)
-                        }, 2400L)
+                        }, 1200L)
                     }
                 }
             }
             wv.loadUrl(targetUrl)
-            runCatching { withTimeout(16_000L) { pageLoaded.await() } }
+            runCatching { withTimeout(14_000L) { pageLoaded.await() } }
         }
         return wv
     }
@@ -309,15 +307,20 @@ object DirectSubscriptionWebEngine {
             else -> activityHost
         }
 
-        if (targetParent != null && webView.parent !== targetParent) {
-            (webView.parent as? ViewGroup)?.removeView(webView)
-            targetParent.addView(
-                webView,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
+        if (targetParent != null) {
+            if (webView.parent !== targetParent || targetParent.childCount != 1) {
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                targetParent.removeAllViews()
+                targetParent.addView(
+                    webView,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
                 )
-            )
+            }
+            webView.bringToFront()
+            webView.requestFocus()
         }
         webView.visibility = View.VISIBLE
         if (webView.width < 300 || webView.height < 300) {
@@ -902,13 +905,12 @@ object DirectSubscriptionWebEngine {
                         }
                     }
 
-                    // Step C: Write Prompt into Gemini Quill (`__quill`) / ChatGPT Lexical (`#prompt-textarea`)
+                    // Step C: Write Prompt into Gemini Quill (`__quill`) / ChatGPT ProseMirror (`#prompt-textarea`)
                     WhatsAIWebDriver.onProgress('3/4 كتابة السؤال وإرساله...');
                     editor = findEditor() || editor;
                     editor.focus();
 
                     if (isGemini && quill && typeof quill.setText === 'function') {
-                        // Direct Quill API updates Angular's FormControl 100% reliably!
                         quill.setText(promptText);
                         quill.setSelection(promptText.length, 0);
                         editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
@@ -919,29 +921,47 @@ object DirectSubscriptionWebEngine {
                         else editor.value = promptText;
                         editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
                     } else {
-                        // Paste as plain text ClipboardEvent (updates both Quill & Lexical internal state!)
-                        let pastedOk = false;
+                        // Clear existing content cleanly for ProseMirror / ContentEditable
                         try {
-                            const textDt = new DataTransfer();
-                            textDt.setData('text/plain', promptText);
-                            editor.dispatchEvent(new ClipboardEvent('paste', {
-                                bubbles: true,
-                                cancelable: true,
-                                clipboardData: textDt
-                            }));
-                            await sleep(200);
-                            pastedOk = (editor.innerText || '').trim().length > 3;
+                            const sel = window.getSelection();
+                            const range = document.createRange();
+                            range.selectNodeContents(editor);
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                            document.execCommand('delete', false, null);
                         } catch (_) {}
 
-                        if (!pastedOk) {
-                            document.execCommand('selectAll', false, null);
-                            document.execCommand('insertText', false, promptText);
+                        editor.dispatchEvent(new InputEvent('beforeinput', {
+                            bubbles: true,
+                            cancelable: true,
+                            inputType: 'insertText',
+                            data: promptText
+                        }));
+                        let insertedOk = false;
+                        try {
+                            insertedOk = document.execCommand('insertText', false, promptText);
+                        } catch (_) {}
+
+                        if (!insertedOk || (editor.innerText || '').trim().length < 3) {
+                            try {
+                                const textDt = new DataTransfer();
+                                textDt.setData('text/plain', promptText);
+                                editor.dispatchEvent(new ClipboardEvent('paste', {
+                                    bubbles: true,
+                                    cancelable: true,
+                                    clipboardData: textDt
+                                }));
+                            } catch (_) {}
+                        }
+                        if ((editor.innerText || '').trim().length < 3) {
+                            editor.innerHTML = '<p>' + promptText.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</p>';
+                            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
                         }
                     }
 
-                    await sleep(550);
+                    await sleep(200);
 
-                    // Step D: Click BOTH `<gem-icon-button.send-button>` host AND inner `<button>` on Gemini!
+                    // Step D: Submit message immediately
                     const triggerSend = async () => {
                         if (isGemini) {
                             const gemHost = document.querySelector('gem-icon-button.send-button')
@@ -956,33 +976,41 @@ object DirectSubscriptionWebEngine {
                             if (innerBtn) await trustedTapElement(innerBtn);
                             if (!gemHost && !innerBtn) WhatsAIWebDriver.nativePressEnter();
                         } else {
-                            const btn = document.querySelector('button#composer-submit-button:not([disabled])')
-                                || document.querySelector('button[data-testid="send-button"]:not([disabled])')
+                            const btn = document.querySelector('button[data-testid="send-button"]:not([disabled])')
+                                || document.querySelector('button#composer-submit-button:not([disabled])')
                                 || document.querySelector('button[aria-label="Send prompt"]:not([disabled])')
                                 || document.querySelector('button[aria-label*="Send"]:not([disabled])')
                                 || document.querySelector('button[aria-label*="إرسال"]:not([disabled])');
-                            if (btn) await trustedTapElement(btn);
-                            else WhatsAIWebDriver.nativePressEnter();
+                            if (btn) {
+                                try { btn.click(); } catch (_) {}
+                                await trustedTapElement(btn);
+                            } else {
+                                const form = editor.closest('form');
+                                if (form && typeof form.requestSubmit === 'function') {
+                                    try { form.requestSubmit(); } catch (_) {}
+                                }
+                                WhatsAIWebDriver.nativePressEnter();
+                            }
                         }
                     };
 
                     await triggerSend();
-                    await sleep(1100);
+                    await sleep(450);
                     if (getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
-                        // Also dispatch Enter key + second tap
+                        editor.focus();
                         editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                         WhatsAIWebDriver.nativePressEnter();
-                        await sleep(300);
+                        await sleep(180);
                         await triggerSend();
                     }
 
-                    WhatsAIWebDriver.onProgress('4/4 استلام الإجابة الحية...');
+                    WhatsAIWebDriver.onProgress('4/4 استلام الإجابة السريعة...');
 
                     let lastCandidate = '';
                     let stableTicks = 0;
 
-                    for (let tick = 0; tick < 80; tick++) {
-                        await sleep(600);
+                    for (let tick = 0; tick < 120; tick++) {
+                        await sleep(300);
 
                         if (window.__whatsAiWireDone && window.__whatsAiLatestWireText.trim().length > 0) {
                             WhatsAIWebDriver.onAnswerReady(window.__whatsAiLatestWireText.trim());
@@ -1000,9 +1028,8 @@ object DirectSubscriptionWebEngine {
 
                         const currentBest = domText || (window.__whatsAiLatestWireText || '').trim();
                         if (!currentBest) {
-                            if (tick === 28 && getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
+                            if (tick === 42 && getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
                                 if (imgB64) {
-                                    // If image blocked submission, trigger automatic text-only fallback!
                                     WhatsAIWebDriver.onImageLimitReached('توقف النموذج مؤقتاً عن قبول رفع الصورة — سيتم التحويل للنص تلقائياً');
                                     return;
                                 }
@@ -1021,7 +1048,7 @@ object DirectSubscriptionWebEngine {
 
                         if (!isGenerating && currentBest === lastCandidate && currentBest.length > 0) {
                             stableTicks++;
-                            if (stableTicks >= 2) {
+                            if (stableTicks >= 1) {
                                 WhatsAIWebDriver.onAnswerReady(currentBest);
                                 return;
                             }

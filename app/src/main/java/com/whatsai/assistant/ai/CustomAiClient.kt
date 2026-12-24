@@ -281,7 +281,8 @@ class CustomAiClient {
         systemPrompt: String,
         agent: AiAgentProfile,
         sendImageDirectly: Boolean = true,
-        startNewConversation: Boolean = false
+        startNewConversation: Boolean = false,
+        lazyOcrFallback: (suspend () -> String)? = null
     ): Result<StructuredImageQaResult> = withContext(Dispatchers.IO) {
         runCatching {
             if (!agent.isReady()) {
@@ -292,35 +293,27 @@ class CustomAiClient {
                 agent.baseUrl.contains("gemini.google.com", ignoreCase = true) ||
                 agent.baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
 
-            fun buildInstruction(isTextOnly: Boolean): String = buildString {
+            fun buildInstruction(isTextOnly: Boolean, textForPrompt: String): String = buildString {
                 appendLine(systemPrompt)
-                appendLine()
-                appendLine("مصدر السؤال: $imageSourceLabel")
                 if (isTextOnly) {
-                    appendLine("النص المستخرج من صورة السؤال عبر OCR:")
-                    appendLine("-------------------------")
-                    appendLine(ocrHintText.ifBlank { "(لم يُعثر على نص مقروء في الصورة)" })
-                    appendLine("-------------------------")
-                    appendLine("المطلوب: نظّف النص أعلاه من أي رموز عشوائية، استخرج نص السؤال والخيارات بوضوح، وأعطِ الإجابة الصحيحة الدقيقة.")
-                } else {
-                    if (ocrHintText.isNotBlank()) {
-                        appendLine("نص OCR المساعد المستخرج من الصورة:")
-                        appendLine(ocrHintText)
-                    }
-                    appendLine("المطلوب: اقرأ السؤال من الصورة المرفقة بدقة، استخرج نص السؤال النظيف (بدون أي أزرار شاشة خارجية)، وأعطِ الإجابة الصحيحة الدقيقة.")
+                    appendLine("نص السؤال المستخرج:")
+                    appendLine(textForPrompt.ifBlank { "(نص غير واضح)" })
+                } else if (textForPrompt.isNotBlank()) {
+                    appendLine("نص مساعد: $textForPrompt")
                 }
-                appendLine("أرجع النتيجة بصيغة JSON سليمة فقط هكذا:")
-                appendLine("""{"has_question": true, "question": "نص السؤال النظيف", "correct_answer": "الإجابة الصحيحة"}""")
-                appendLine("""وإذا لم يكن هناك أي سؤال أرجع: {"has_question": false, "question": "", "correct_answer": ""}""")
+                appendLine("أجب باختصار شديد وسرعة في سطر JSON واحد فقط بدون شرح طويل:")
+                appendLine("""{"has_question":true,"question":"السؤال باختصار","correct_answer":"الإجابة الصحيحة مباشرة"}""")
+                append("""أو إذا لم يوجد سؤال: {"has_question":false,"question":"","correct_answer":""}""")
             }
 
             var actuallySentAsImage = sendImageDirectly
             var rejectedImageUpload = false
             var notice = ""
+            var resolvedOcrText = ocrHintText
 
             val (rawText, usedTokens) = if (sendImageDirectly) {
                 try {
-                    val prompt = buildInstruction(isTextOnly = false)
+                    val prompt = buildInstruction(isTextOnly = false, textForPrompt = resolvedOcrText)
                     if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
                         val webAnswer = DirectSubscriptionWebEngine.askDirectWebSubscription(
                             context = context,
@@ -330,7 +323,7 @@ class CustomAiClient {
                             bitmap = bitmap,
                             startNewConversation = startNewConversation
                         ).getOrThrow()
-                        webAnswer to (estimateTokens(prompt + webAnswer) + 250)
+                        webAnswer to (estimateTokens(prompt + webAnswer) + 220)
                     } else {
                         val base64Jpeg = encodeBitmapToBase64(bitmap)
                         if (isGemini) executeGeminiVisionCall(agent, prompt, base64Jpeg)
@@ -346,12 +339,17 @@ class CustomAiClient {
                         msg.contains("vision", ignoreCase = true) ||
                         msg.contains("رفع الصور")
 
-                    if (isImageQuotaOrUnsupported && ocrHintText.isNotBlank()) {
-                        // Automatic Fallback to Extracted Text!
+                    if (isImageQuotaOrUnsupported) {
+                        if (resolvedOcrText.isBlank() && lazyOcrFallback != null) {
+                            resolvedOcrText = lazyOcrFallback.invoke()
+                        }
+                    }
+
+                    if (isImageQuotaOrUnsupported && resolvedOcrText.isNotBlank()) {
                         actuallySentAsImage = false
                         rejectedImageUpload = true
                         notice = "⚠️ تنبيه: توقف (${agent.name}) عن استقبال الصور أو وصل للحد اليومي — تم التحويل تلقائياً لإرسال النص المستخرج!"
-                        val textPrompt = buildInstruction(isTextOnly = true)
+                        val textPrompt = buildInstruction(isTextOnly = true, textForPrompt = resolvedOcrText)
                         if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
                             val webTextAns = DirectSubscriptionWebEngine.askDirectWebSubscription(
                                 context = context,
@@ -374,8 +372,7 @@ class CustomAiClient {
                     }
                 }
             } else {
-                // Pure Text-Only Mode (Zero Image Upload!)
-                val textPrompt = buildInstruction(isTextOnly = true)
+                val textPrompt = buildInstruction(isTextOnly = true, textForPrompt = resolvedOcrText)
                 if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
                     val webTextAns = DirectSubscriptionWebEngine.askDirectWebSubscription(
                         context = context,
@@ -397,7 +394,7 @@ class CustomAiClient {
 
             parseStructuredQaResponse(
                 rawText = rawText,
-                ocrFallback = ocrHintText,
+                ocrFallback = resolvedOcrText,
                 tokensUsed = usedTokens,
                 sentAsImage = actuallySentAsImage,
                 imageRejectedByModel = rejectedImageUpload,

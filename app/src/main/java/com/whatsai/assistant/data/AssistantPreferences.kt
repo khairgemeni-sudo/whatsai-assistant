@@ -23,8 +23,9 @@ data class AssistantSettings(
     val activeChatAgentId: String = "builtin_gemini"
 ) {
     fun activeImageAgents(): List<AiAgentProfile> {
-        val selected = agents.filter { it.isActiveForImages && it.isReady() }
-        if (selected.isNotEmpty()) return selected
+        // Exclusive Single-Agent Execution: Always runs ONLY the 1 selected active agent for maximum speed & zero WebView collision!
+        val selected = agents.firstOrNull { it.isActiveForImages && it.isReady() }
+        if (selected != null) return listOf(selected)
         return agents.filter { it.isReady() }.take(1)
     }
 }
@@ -44,23 +45,38 @@ class AssistantPreferences(private val context: Context) {
 
     val settingsFlow: Flow<AssistantSettings> = context.dataStore.data.map { prefs ->
         val modeStr = prefs[KEY_DISPLAY_MODE] ?: DisplayMode.BOTH.name
-        val strategyStr = prefs[KEY_IMAGE_STRATEGY] ?: ImageSendStrategy.AUTO_SMART.name
+        // Default to EXTRACT_TEXT_ONLY or AUTO_SMART? Default EXTRACT_TEXT_ONLY / AUTO_SMART:
+        // Let's default to EXTRACT_TEXT_ONLY? Wait: user asked for ultra-fast replies + keeping the option! Let's keep AUTO_SMART or EXTRACT_TEXT_ONLY selectable, and make both blazing fast!
+        val strategyStr = prefs[KEY_IMAGE_STRATEGY] ?: ImageSendStrategy.EXTRACT_TEXT_ONLY.name
         val threadStr = prefs[KEY_THREAD_MODE] ?: ConversationThreadMode.SAME_CONVERSATION.name
         val agentsJson = prefs[KEY_AGENTS_JSON]
         val parsedAgents = parseAgents(agentsJson)
+
+        // Ensure at most ONE agent has isActiveForImages = true
+        var foundActive = false
+        val exclusiveAgents = parsedAgents.map { agent ->
+            if (agent.isActiveForImages && !foundActive) {
+                foundActive = true
+                agent
+            } else if (agent.isActiveForImages) {
+                agent.copy(isActiveForImages = false)
+            } else {
+                agent
+            }
+        }
 
         AssistantSettings(
             isEnabled = prefs[KEY_ENABLED] ?: false,
             displayMode = runCatching { DisplayMode.valueOf(modeStr) }.getOrDefault(DisplayMode.BOTH),
             imageSendStrategy = runCatching { ImageSendStrategy.valueOf(strategyStr) }
-                .getOrDefault(ImageSendStrategy.AUTO_SMART),
+                .getOrDefault(ImageSendStrategy.EXTRACT_TEXT_ONLY),
             conversationThreadMode = runCatching { ConversationThreadMode.valueOf(threadStr) }
                 .getOrDefault(ConversationThreadMode.SAME_CONVERSATION),
             monitorAllGalleryImages = prefs[KEY_MONITOR_ALL] ?: true,
             systemPrompt = prefs[KEY_SYSTEM_PROMPT]
-                ?: "أنت خبير ذكي لحل الأسئلة والاختبارات. استخرج السؤال بدقة كاملة (مع الخيارات إن وجدت) وأعطِ الإجابة الصحيحة المباشرة والواضحة.",
-            agents = parsedAgents,
-            activeChatAgentId = prefs[KEY_CHAT_AGENT_ID] ?: parsedAgents.firstOrNull()?.id.orEmpty()
+                ?: "أنت خبير سريع لحل الأسئلة. استخرج السؤال باختصار وأعطِ الإجابة الصحيحة المباشرة فوراً.",
+            agents = exclusiveAgents,
+            activeChatAgentId = prefs[KEY_CHAT_AGENT_ID] ?: exclusiveAgents.firstOrNull()?.id.orEmpty()
         )
     }
 
@@ -96,7 +112,11 @@ class AssistantPreferences(private val context: Context) {
 
     suspend fun upsertAgent(profile: AiAgentProfile) {
         context.dataStore.edit { prefs ->
-            val current = parseAgents(prefs[KEY_AGENTS_JSON]).toMutableList()
+            var current = parseAgents(prefs[KEY_AGENTS_JSON]).toMutableList()
+            if (profile.isActiveForImages) {
+                // Exclusive Radio Behavior: activating this agent turns OFF all other agents!
+                current = current.map { it.copy(isActiveForImages = false) }.toMutableList()
+            }
             val index = current.indexOfFirst { it.id == profile.id }
             if (index >= 0) {
                 current[index] = profile.normalizedForToday()
@@ -115,12 +135,29 @@ class AssistantPreferences(private val context: Context) {
         }
     }
 
-    suspend fun toggleAgentForImages(agentId: String, active: Boolean) {
+    /**
+     * Exclusive Single-Agent Selector: Selecting [agentId] automatically turns OFF every other agent!
+     */
+    suspend fun selectExclusiveAgentForImages(agentId: String) {
         context.dataStore.edit { prefs ->
             val updated = parseAgents(prefs[KEY_AGENTS_JSON]).map {
-                if (it.id == agentId) it.copy(isActiveForImages = active) else it
+                it.copy(isActiveForImages = (it.id == agentId))
             }
             prefs[KEY_AGENTS_JSON] = encodeAgents(updated)
+            prefs[KEY_CHAT_AGENT_ID] = agentId
+        }
+    }
+
+    suspend fun toggleAgentForImages(agentId: String, active: Boolean) {
+        if (active) {
+            selectExclusiveAgentForImages(agentId)
+        } else {
+            context.dataStore.edit { prefs ->
+                val updated = parseAgents(prefs[KEY_AGENTS_JSON]).map {
+                    if (it.id == agentId) it.copy(isActiveForImages = false) else it
+                }
+                prefs[KEY_AGENTS_JSON] = encodeAgents(updated)
+            }
         }
     }
 

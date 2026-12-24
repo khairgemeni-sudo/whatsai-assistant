@@ -14,8 +14,6 @@ import com.whatsai.assistant.data.SavedQaItem
 import com.whatsai.assistant.notification.AnswerNotificationHelper
 import com.whatsai.assistant.ocr.OcrExtractor
 import com.whatsai.assistant.overlay.FloatingBubbleService
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
@@ -74,63 +72,63 @@ object ImageQuestionPipeline {
         val networkTier = NetworkSpeedChecker.detectSpeedTier(context)
         val startNewChat = settings.conversationThreadMode == ConversationThreadMode.NEW_CONVERSATION
 
-        val agentNames = activeAgents.joinToString(" + ") { it.name.substringBefore(" (") }
-        AnswerHistoryRepository.setStatus("جاري استخراج النص العربي/الإنجليزي وفحص الصورة عبر: $agentNames...")
+        val activeAgent = activeAgents.first().normalizedForToday()
+        val activeShortName = activeAgent.name.substringBefore(" (")
+
+        val sendImageDirectly: Boolean = when (settings.imageSendStrategy) {
+            ImageSendStrategy.EXTRACT_TEXT_ONLY -> false
+            ImageSendStrategy.AUTO_SMART -> {
+                when {
+                    activeAgent.hasReachedImageLimit() -> false
+                    networkTier == NetworkSpeedTier.WEAK -> false
+                    else -> true
+                }
+            }
+            ImageSendStrategy.DIRECT_IMAGE -> !activeAgent.hasReachedImageLimit()
+        }
+
+        AnswerHistoryRepository.setStatus("⚡ جاري الحل السريع عبر: $activeShortName...")
 
         if ((settings.displayMode == DisplayMode.FLOATING_BUBBLE || settings.displayMode == DisplayMode.BOTH) &&
             Settings.canDrawOverlays(context)
         ) {
-            FloatingBubbleService.showLoading(context, "$senderName • $agentNames")
+            FloatingBubbleService.showLoading(context, "$senderName • $activeShortName")
         }
 
-        // Extract clean Arabic + English text offline using Tesseract 5 + ML Kit
-        val extractedText = ocrExtractor.extractText(context, bitmap)
         val vaultDb = QaVaultDatabase.getInstance(context)
         val proactiveAlerts = mutableListOf<String>()
 
-        val agentOutcomes = coroutineScope {
-            activeAgents.map { rawAgent ->
-                val agent = rawAgent.normalizedForToday()
-                async {
-                    // Decide whether THIS agent should receive Direct Image or Extracted Text
-                    val sendImageDirectly: Boolean = when (settings.imageSendStrategy) {
-                        ImageSendStrategy.EXTRACT_TEXT_ONLY -> false
-                        ImageSendStrategy.AUTO_SMART -> {
-                            when {
-                                agent.hasReachedImageLimit() -> {
-                                    proactiveAlerts.add("ℹ️ [${agent.name.substringBefore(" (")}]: انتهى حد رفع الصور اليومي — تم الإرسال كنص مستخرج تلقائياً.")
-                                    false
-                                }
-                                networkTier == NetworkSpeedTier.WEAK -> {
-                                    proactiveAlerts.add("📶 الإنترنت ضعيف حالياً — تم استخراج النص وإرساله مباشرة لسرعة الإجابة.")
-                                    false
-                                }
-                                else -> true
-                            }
-                        }
-                        ImageSendStrategy.DIRECT_IMAGE -> {
-                            if (agent.hasReachedImageLimit()) {
-                                proactiveAlerts.add("⚠️ [${agent.name.substringBefore(" (")}]: وصل للحد اليومي للصور (${agent.dailyImageLimit}) — تم التحويل لإرسال النص المستخرج.")
-                                false
-                            } else {
-                                true
-                            }
-                        }
-                    }
-
-                    agent to aiClient.analyzeImageForQa(
-                        context = context,
-                        bitmap = bitmap,
-                        ocrHintText = extractedText,
-                        imageSourceLabel = senderName,
-                        systemPrompt = settings.systemPrompt,
-                        agent = agent,
-                        sendImageDirectly = sendImageDirectly,
-                        startNewConversation = startNewChat
-                    )
-                }
-            }.map { it.await() }
+        if (settings.imageSendStrategy == ImageSendStrategy.AUTO_SMART) {
+            if (activeAgent.hasReachedImageLimit()) {
+                proactiveAlerts.add("ℹ️ [$activeShortName]: انتهى حد رفع الصور اليومي — تم الإرسال كنص مستخرج تلقائياً.")
+            } else if (networkTier == NetworkSpeedTier.WEAK) {
+                proactiveAlerts.add("📶 الإنترنت ضعيف حالياً — تم استخراج النص وإرساله مباشرة لسرعة الإجابة.")
+            }
+        } else if (settings.imageSendStrategy == ImageSendStrategy.DIRECT_IMAGE && activeAgent.hasReachedImageLimit()) {
+            proactiveAlerts.add("⚠️ [$activeShortName]: وصل للحد اليومي للصور (${activeAgent.dailyImageLimit}) — تم التحويل لإرسال النص المستخرج.")
         }
+
+        // Only run offline OCR up-front when sending text-only (saves ~300ms when sending direct image on fast Wi-Fi!)
+        val extractedText = if (!sendImageDirectly) {
+            ocrExtractor.extractText(context, bitmap)
+        } else {
+            ""
+        }
+
+        val singleOutcome = aiClient.analyzeImageForQa(
+            context = context,
+            bitmap = bitmap,
+            ocrHintText = extractedText,
+            lazyOcrFallback = { ocrExtractor.extractText(context, bitmap) },
+            imageSourceLabel = senderName,
+            systemPrompt = settings.systemPrompt,
+            agent = activeAgent,
+            sendImageDirectly = sendImageDirectly,
+            startNewConversation = startNewChat
+        )
+
+        val agentOutcomes = listOf(activeAgent to singleOutcome)
+        val agentNames = activeShortName
 
         val formattedBlocks = mutableListOf<String>()
         var anyQuestionDetected = false

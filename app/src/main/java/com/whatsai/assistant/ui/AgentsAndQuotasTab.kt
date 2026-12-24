@@ -330,7 +330,9 @@ private fun TotalQuotaSummaryCard(agents: List<AiAgentProfile>) {
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
             Text(
-                text = "الوكلاء الجاهزون والنشطون لتحليل الصور: ${agents.count { it.isActiveForImages && it.isReady() }} من أصل ${agents.size}",
+                text = "النموذج النشط حالياً (يعمل منفرداً بأقصى سرعة): ${
+                    agents.firstOrNull { it.isActiveForImages }?.name?.substringBefore(" (") ?: "غير محدد"
+                }",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

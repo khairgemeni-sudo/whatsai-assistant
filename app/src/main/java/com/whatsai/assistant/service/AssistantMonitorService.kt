@@ -115,8 +115,8 @@ class AssistantMonitorService : LifecycleService() {
                 super.onChange(selfChange, uri)
                 debounceJob?.cancel()
                 debounceJob = lifecycleScope.launch {
-                    // Wait briefly so Camera or WhatsApp finishes writing the image file
-                    delay(500)
+                    // Ultra-fast 150ms detection as soon as WhatsApp or Camera flushes the photo!
+                    delay(150)
                     inspectNewlyAddedGalleryImage()
                 }
             }

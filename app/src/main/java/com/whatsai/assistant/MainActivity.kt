@@ -68,6 +68,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -100,6 +101,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.whatsai.assistant.ai.NativeAiAppBridge
 import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AnswerHistoryRepository
 import com.whatsai.assistant.data.AssistantPreferences
@@ -185,7 +187,7 @@ fun WhatsAIMainApp() {
                         Column {
                             Text("WhatsAI Pro", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
                             Text(
-                                text = "الإصدار الذكي v2.4 • دعم عربي وبصري متكامل",
+                                text = "إصدار السرعة الفائقة v2.5 Turbo • وكيل نشط منفرد",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -370,7 +372,7 @@ private fun ControlHomeTab(
             }
         )
 
-        // 3. Choose Which Agent(s) Answer Incoming Images + Dual Token & Image Quotas
+        // 3. Exclusive Single Active Agent Selector (Selecting one automatically stops the other for maximum speed!)
         StyledSectionCard {
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -378,7 +380,7 @@ private fun ControlHomeTab(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "🤖 الوكلاء المجيبون على الأسئلة",
+                    text = "⚡ النموذج النشط حالياً (وكيل منفرد سريع)",
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp,
                     color = MaterialTheme.colorScheme.primary
@@ -388,73 +390,148 @@ private fun ControlHomeTab(
                 }
             }
             Text(
-                text = "اختر وكيلاً واحداً أو فعّل Gemini Pro و ChatGPT Plus معاً للمقارنة الفورية:",
+                text = "يعمل نموذج واحد فقط بكامل السرعة بدون أي تداخل — عند اختيار نموذج يتوقف الآخر تلقائياً:",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                settings.agents.forEach { agent ->
-                    val clean = agent.normalizedForToday()
-                    val shortName = agent.name.substringBefore(" (")
-                    FilterChip(
-                        selected = agent.isActiveForImages,
-                        onClick = {
-                            scope.launch {
-                                prefs.toggleAgentForImages(agent.id, !agent.isActiveForImages)
-                            }
-                        },
-                        label = {
-                            Text(
-                                text = buildString {
-                                    append(if (agent.isReady()) "🟢 " else "⚪ ")
-                                    append("$shortName • ${agent.selectedModel}")
-                                },
-                                fontSize = 12.sp
-                            )
-                        }
-                    )
+            settings.agents.forEach { agent ->
+                val clean = agent.normalizedForToday()
+                val shortName = agent.name.substringBefore(" (")
+                val isSelected = agent.isActiveForImages
 
-                    // Compact dual quota summary (Tokens + Images) per agent
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                        )
+                        .border(
+                            width = if (isSelected) 1.5.dp else 0.8.dp,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clickable {
+                            scope.launch {
+                                prefs.selectExclusiveAgentForImages(agent.id)
+                                Toast.makeText(
+                                    context,
+                                    "⚡ تم تفعيل ($shortName) وإيقاف بقية النماذج تلقائياً",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text(
-                                text = "$shortName • توكن: ${numFmt.format(clean.tokensUsedToday)} / ${numFmt.format(clean.dailyTokenLimit)}",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            RadioButton(
+                                selected = isSelected,
+                                onClick = {
+                                    scope.launch {
+                                        prefs.selectExclusiveAgentForImages(agent.id)
+                                        Toast.makeText(
+                                            context,
+                                            "⚡ تم تفعيل ($shortName) وإيقاف بقية النماذج تلقائياً",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
                             )
-                            Text(
-                                text = "صور اليوم: ${clean.imagesSentToday}/${clean.dailyImageLimit}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (clean.hasReachedImageLimit()) BrandRose
-                                else if (clean.isNearImageLimit()) BrandAmber
-                                else BrandCyan
-                            )
+                            Column {
+                                Text(
+                                    text = buildString {
+                                        append(if (agent.isReady()) "🟢 " else "⚪ ")
+                                        append(shortName)
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.5.sp
+                                )
+                                Text(
+                                    text = "النموذج: ${agent.selectedModel}",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
-                        LinearProgressIndicator(
-                            progress = { clean.usageRatio() },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = MaterialTheme.colorScheme.primary,
-                            trackColor = MaterialTheme.colorScheme.surface
+                        Text(
+                            text = if (isSelected) "نشط الآن ⚡" else "متوقف",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "توكن اليوم: ${numFmt.format(clean.tokensUsedToday)} / ${numFmt.format(clean.dailyTokenLimit)}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "صور اليوم: ${clean.imagesSentToday}/${clean.dailyImageLimit}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (clean.hasReachedImageLimit()) BrandRose
+                            else if (clean.isNearImageLimit()) BrandAmber
+                            else BrandCyan
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { clean.usageRatio() },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surface
+                    )
+                }
+            }
+
+            // Optional 1-tap launch / share to installed official Gemini & ChatGPT Android apps
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        NativeAiAppBridge.shareTextToOfficialApp(
+                            context = context,
+                            preferGemini = true,
+                            text = "أجب باختصار شديد عن السؤال التالي:"
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("↗ تطبيق Gemini الرسمي", fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        NativeAiAppBridge.shareTextToOfficialApp(
+                            context = context,
+                            preferGemini = false,
+                            text = "أجب باختصار شديد عن السؤال التالي:"
+                        )
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("↗ تطبيق ChatGPT الرسمي", fontSize = 11.sp)
                 }
             }
         }
