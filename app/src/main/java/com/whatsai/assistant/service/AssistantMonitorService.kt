@@ -87,7 +87,18 @@ class AssistantMonitorService : LifecycleService() {
             else -> {
                 val notification = AnswerNotificationHelper.buildMonitorForegroundNotification(this)
                 startForeground(AnswerNotificationHelper.MONITOR_NOTIFICATION_ID, notification)
-                AnswerHistoryRepository.setStatus("نشط الآن: يراقب أي صورة جديدة (الكاميرا • واتساب • المعرض)")
+                AnswerHistoryRepository.setStatus("⚡ نشط بالخلفية: يراقب الصور ويجيب فوراً بدون مغادرة واتساب")
+                lifecycleScope.launch {
+                    val snap = AssistantPreferences(applicationContext).getSnapshot()
+                    val active = snap.activeImageAgents().firstOrNull()
+                    if (active != null && active.authMode == com.whatsai.assistant.data.AuthMode.WEB_SUBSCRIPTION) {
+                        val isGem = active.id == "builtin_gemini" || active.protocol == com.whatsai.assistant.data.AgentProtocol.GEMINI
+                        com.whatsai.assistant.websession.DirectSubscriptionWebEngine.prewarmSessionInBackground(
+                            applicationContext,
+                            isGem
+                        )
+                    }
+                }
             }
         }
         return START_STICKY
@@ -115,9 +126,8 @@ class AssistantMonitorService : LifecycleService() {
                 super.onChange(selfChange, uri)
                 debounceJob?.cancel()
                 debounceJob = lifecycleScope.launch {
-                    // Ultra-fast 150ms detection as soon as WhatsApp or Camera flushes the photo!
-                    delay(150)
-                    inspectNewlyAddedGalleryImage()
+                    delay(200)
+                    inspectNewlyAddedGalleryImage(retryAttempt = 0)
                 }
             }
         }
@@ -132,7 +142,7 @@ class AssistantMonitorService : LifecycleService() {
         }
     }
 
-    private suspend fun inspectNewlyAddedGalleryImage() = withContext(Dispatchers.IO) {
+    private suspend fun inspectNewlyAddedGalleryImage(retryAttempt: Int = 0): Unit = withContext(Dispatchers.IO) {
         val settings = AssistantPreferences(applicationContext).getSnapshot()
         if (!settings.isEnabled) return@withContext
 
@@ -148,6 +158,7 @@ class AssistantMonitorService : LifecycleService() {
         }.toTypedArray()
 
         val sortOrder = "${MediaStore.Images.Media._ID} DESC"
+        var needsPendingRetry = false
 
         runCatching {
             contentResolver.query(
@@ -166,7 +177,10 @@ class AssistantMonitorService : LifecycleService() {
 
                 val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val isPending = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.IS_PENDING))
-                    if (isPending == 1) return@use // Wait until file finishes flushing
+                    if (isPending == 1) {
+                        needsPendingRetry = true
+                        return@use
+                    }
                     cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)).orEmpty()
                 } else ""
 
@@ -187,23 +201,31 @@ class AssistantMonitorService : LifecycleService() {
                 val isWhatsAppSent = isWhatsApp && (relPath.contains("/Sent", true) || bucket.equals("Sent", true))
                 if (isWhatsAppSent) return@use
 
-                lastProcessedMediaId = maxOf(lastProcessedMediaId, id)
-
                 val sourceLabel = classifyImageSource(bucket, relPath, name)
                 val contentUri = Uri.withAppendedPath(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                     id.toString()
                 )
 
-                decodeBitmap(contentUri)?.let { bitmap ->
-                    ImageQuestionPipeline.processIncomingWhatsAppImage(
-                        context = applicationContext,
-                        bitmap = bitmap,
-                        senderName = sourceLabel,
-                        sourceKey = "mediastore_$id"
-                    )
+                val decoded = decodeBitmap(contentUri)
+                if (decoded == null) {
+                    needsPendingRetry = true
+                    return@use
                 }
+
+                lastProcessedMediaId = maxOf(lastProcessedMediaId, id)
+                ImageQuestionPipeline.processIncomingWhatsAppImage(
+                    context = applicationContext,
+                    bitmap = decoded,
+                    senderName = sourceLabel,
+                    sourceKey = "mediastore_$id"
+                )
             }
+        }
+
+        if (needsPendingRetry && retryAttempt < 5) {
+            delay(300)
+            inspectNewlyAddedGalleryImage(retryAttempt + 1)
         }
     }
 

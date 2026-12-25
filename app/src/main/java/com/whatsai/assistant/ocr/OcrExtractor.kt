@@ -15,29 +15,32 @@ import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Turbo Cached Bilingual Arabic + English OCR Engine (v2.5):
- * - Keeps the `TessBaseAPI` (`ara+eng`) neural engine warm in memory so we NEVER pay the 1.2s model-loading cost per photo!
- * - Downscales oversized 12MP/4K camera photos to an optimal 1024px max dimension before OCR, cutting OCR time by 4x (~250-350ms)!
+ * Crash-Proof High-Speed Bilingual Arabic + English OCR Engine (v2.6):
+ * - Copies `tessdata` (`ara.traineddata` + `eng.traineddata`) once to disk and caches the directory path.
+ * - Downscales oversized 12MP/4K photos to 960px max dimension (4x faster pixel scanning).
+ * - Uses fresh `TessBaseAPI` lifecycle inside `runCatching` with proper `recycle()` so native C++ `libtesseract.so`
+ *   never hits stale page-iterator state across sequential background images, with instant Google ML Kit fallback!
  */
 class OcrExtractor {
 
     private val mlKitRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val tessMutex = Mutex()
-    private var cachedTessApi: TessBaseAPI? = null
+    @Volatile
+    private var cachedTessRootDir: File? = null
 
-    suspend fun extractText(context: Context, bitmap: Bitmap): String = withContext(Dispatchers.Default) {
+    suspend fun extractText(context: Context, bitmap: Bitmap): String = withContext(Dispatchers.IO) {
         val optimizedBitmap = scaleForFastOcr(bitmap)
 
-        // 1. Primary: Warm Cached Offline Tesseract 5 Bilingual Arabic + English (`ara+eng`)
+        // 1. Fast Offline Tesseract 5 Bilingual Arabic + English (`ara+eng`)
         val tesseractText = runCatching {
-            extractWithWarmTesseract(context.applicationContext, optimizedBitmap)
+            extractWithSafeTesseract(context.applicationContext, optimizedBitmap)
         }.getOrDefault("")
 
         if (tesseractText.isNotBlank() && hasMeaningfulArabicOrWords(tesseractText)) {
             return@withContext cleanOcrArtifacts(tesseractText)
         }
 
-        // 2. Secondary / Supplement: Fast Google ML Kit
+        // 2. Fast Google ML Kit Fallback / Supplement
         val mlKitText = runCatching {
             val image = InputImage.fromBitmap(optimizedBitmap, 0)
             mlKitRecognizer.process(image).await().text.trim()
@@ -51,36 +54,32 @@ class OcrExtractor {
         cleanOcrArtifacts(best)
     }
 
-    private suspend fun extractWithWarmTesseract(appContext: Context, bitmap: Bitmap): String {
+    private suspend fun extractWithSafeTesseract(appContext: Context, bitmap: Bitmap): String {
         return tessMutex.withLock {
-            val tess = getOrInitTess(appContext) ?: return@withLock ""
+            val baseDir = cachedTessRootDir ?: ensureTessDataCopied(appContext).also {
+                cachedTessRootDir = it
+            }
             val argb = if (bitmap.config == Bitmap.Config.ARGB_8888) {
                 bitmap
             } else {
-                bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return@withLock ""
             }
-            tess.setImage(argb)
-            val text = tess.utF8Text?.trim().orEmpty()
-            tess.clear()
-            text
-        }
-    }
-
-    private fun getOrInitTess(appContext: Context): TessBaseAPI? {
-        cachedTessApi?.let { return it }
-        val baseDir = ensureTessDataCopied(appContext)
-        val api = TessBaseAPI()
-        return if (api.init(baseDir.absolutePath, "ara+eng")) {
-            cachedTessApi = api
-            api
-        } else {
-            runCatching { api.recycle() }
-            null
+            val tess = TessBaseAPI()
+            try {
+                if (!tess.init(baseDir.absolutePath, "ara+eng")) {
+                    return@withLock ""
+                }
+                tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
+                tess.setImage(argb)
+                tess.utF8Text?.trim().orEmpty()
+            } finally {
+                runCatching { tess.recycle() }
+            }
         }
     }
 
     private fun scaleForFastOcr(src: Bitmap): Bitmap {
-        val maxDim = 1050
+        val maxDim = 960
         if (src.width <= maxDim && src.height <= maxDim) return src
         val ratio = minOf(maxDim.toFloat() / src.width, maxDim.toFloat() / src.height)
         return Bitmap.createScaledBitmap(

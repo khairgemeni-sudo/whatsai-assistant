@@ -10,6 +10,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -25,10 +27,22 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          ./gradlew assembleDebug --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/WhatsAI-Pro-v2.6.0.apk
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: whatsai-assistant-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/WhatsAI-Pro-v2.6.0.apk
+
+      - name: Publish Public APK Release (Direct Link for Anyone)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.6.0
+          name: "WhatsAI Pro v2.6.0 — الإصدار الخلفي الصامت فائق السرعة"
+          body: "تحميل مباشر لملف التطبيق WhatsAI-Pro-v2.6.0.apk لأي شخص يملك الرابط (بدون تسجيل دخول)."
+          files: app/build/outputs/apk/debug/WhatsAI-Pro-v2.6.0.apk
+          prerelease: false

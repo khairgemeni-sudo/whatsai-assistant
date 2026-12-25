@@ -134,6 +134,24 @@ object DirectSubscriptionWebEngine {
         }
     }
 
+    fun prewarmSessionInBackground(context: Context, isGemini: Boolean) {
+        val appCtx = context.applicationContext
+        if (!hasActiveCookies(isGemini)) return
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                val wv = getOrCreateWebView(appCtx, isGemini)
+                reattachWebViewToBestHost(appCtx, wv)
+                wv.onResume()
+                wv.resumeTimers()
+                val expectedHost = if (isGemini) "gemini.google.com" else "chatgpt.com"
+                val targetUrl = if (isGemini) GEMINI_WEB_URL else CHATGPT_WEB_URL
+                if (!wv.url.orEmpty().contains(expectedHost)) {
+                    wv.loadUrl(targetUrl)
+                }
+            }
+        }
+    }
+
     fun hasActiveCookies(isGemini: Boolean): Boolean {
         val cm = CookieManager.getInstance()
         return if (isGemini) {
@@ -289,21 +307,28 @@ object DirectSubscriptionWebEngine {
                     if (url?.contains(expectedHost) == true && !pageLoaded.isCompleted) {
                         Handler(Looper.getMainLooper()).postDelayed({
                             if (!pageLoaded.isCompleted) pageLoaded.complete(Unit)
-                        }, 1200L)
+                        }, 2100L)
                     }
                 }
             }
             wv.loadUrl(targetUrl)
-            runCatching { withTimeout(14_000L) { pageLoaded.await() } }
+            runCatching { withTimeout(16_000L) { pageLoaded.await() } }
         }
         return wv
     }
 
     private fun reattachWebViewToBestHost(context: Context, webView: WebView) {
         val activityHost = activityHostRef?.get()
+        // CRITICAL: When the user is inside WhatsApp, MainActivity is in STOPPED state (`windowVisibility != View.VISIBLE`),
+        // which causes Android Chromium to freeze JS timers & network callbacks!
+        // Always prefer the active `backgroundOverlayHost` when Draw-Over-Apps is granted OR MainActivity is not currently visible!
+        val isActivityVisible = activityHost != null &&
+            activityHost.isAttachedToWindow &&
+            activityHost.windowVisibility == View.VISIBLE
+
         val targetParent: FrameLayout? = when {
-            activityHost != null && activityHost.isAttachedToWindow -> activityHost
-            Settings.canDrawOverlays(context) -> getOrCreateBackgroundOverlayHost(context.applicationContext)
+            Settings.canDrawOverlays(context) -> getOrCreateBackgroundOverlayHost(context.applicationContext) ?: activityHost
+            isActivityVisible -> activityHost
             else -> activityHost
         }
 
@@ -320,7 +345,6 @@ object DirectSubscriptionWebEngine {
                 )
             }
             webView.bringToFront()
-            webView.requestFocus()
         }
         webView.visibility = View.VISIBLE
         if (webView.width < 300 || webView.height < 300) {
@@ -775,8 +799,112 @@ object DirectSubscriptionWebEngine {
                     }
 
                     // =========================================================================
-                    // UI DRIVER FOR GEMINI (Quill __quill + gem-icon-button.send-button) & CHATGPT
+                    // DIRECT FAST-PATH FOR CHATGPT (Text-Only via authenticated /backend-api/conversation!)
+                    // Runs in pure background fetch() with ZERO DOM / button-tap delay (~1.5s response!),
+                    // falling back seamlessly to UI driver below if ChatGPT requires sentinel UI tokens!
                     // =========================================================================
+                    if (!isGemini && !imgB64) {
+                        try {
+                            WhatsAIWebDriver.onProgress('2/4 اتصال سريع مباشر بخادم ChatGPT Plus...');
+                            const sessResp = await fetch('/api/auth/session', { credentials: 'include' });
+                            if (sessResp.ok) {
+                                const sessJson = await sessResp.json();
+                                const accessToken = sessJson && sessJson.accessToken;
+                                if (accessToken) {
+                                    const reqHeaders = {
+                                        'Content-Type': 'application/json',
+                                        'Accept': 'text/event-stream',
+                                        'Authorization': 'Bearer ' + accessToken
+                                    };
+                                    try {
+                                        const reqResp = await fetch('/backend-api/sentinel/chat-requirements', {
+                                            method: 'POST',
+                                            credentials: 'include',
+                                            headers: {
+                                                'Content-Type': 'application/json',
+                                                'Authorization': 'Bearer ' + accessToken
+                                            },
+                                            body: JSON.stringify({})
+                                        });
+                                        if (reqResp.ok) {
+                                            const reqData = await reqResp.json();
+                                            if (reqData && reqData.token) {
+                                                reqHeaders['Openai-Sentinel-Chat-Requirements-Token'] = reqData.token;
+                                            }
+                                        }
+                                    } catch (_) {}
+
+                                    const uid = () => (crypto && crypto.randomUUID)
+                                        ? crypto.randomUUID()
+                                        : ('xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+                                            const r = Math.random() * 16 | 0;
+                                            return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+                                        }));
+
+                                    const useExistingConv = !startNewChat && window.__whatsAiChatGptConvId && window.__whatsAiChatGptParentId;
+                                    const convPayload = {
+                                        action: 'next',
+                                        messages: [{
+                                            id: uid(),
+                                            author: { role: 'user' },
+                                            content: { content_type: 'text', parts: [promptText] }
+                                        }],
+                                        parent_message_id: useExistingConv ? window.__whatsAiChatGptParentId : uid(),
+                                        model: 'auto',
+                                        timezone_offset_min: new Date().getTimezoneOffset(),
+                                        conversation_mode: { kind: 'primary_assistant' },
+                                        websocket_request_id: uid()
+                                    };
+                                    if (useExistingConv) {
+                                        convPayload.conversation_id = window.__whatsAiChatGptConvId;
+                                    }
+
+                                    const convResp = await fetch('/backend-api/conversation', {
+                                        method: 'POST',
+                                        credentials: 'include',
+                                        headers: reqHeaders,
+                                        body: JSON.stringify(convPayload)
+                                    });
+
+                                    if (convResp.ok) {
+                                        const sseRaw = await convResp.text();
+                                        let assembled = '';
+                                        for (const line of sseRaw.split('\n')) {
+                                            if (!line.startsWith('data: ')) continue;
+                                            const chunk = line.slice(6).trim();
+                                            if (!chunk || chunk === '[DONE]') continue;
+                                            try {
+                                                const obj = JSON.parse(chunk);
+                                                if (obj.conversation_id) window.__whatsAiChatGptConvId = obj.conversation_id;
+                                                if (obj.message && obj.message.id && obj.message.author && obj.message.author.role === 'assistant') {
+                                                    window.__whatsAiChatGptParentId = obj.message.id;
+                                                    const parts = (obj.message.content && obj.message.content.parts) || [];
+                                                    const txt = parts.filter(p => typeof p === 'string').join('');
+                                                    if (txt) assembled = txt;
+                                                }
+                                                if (typeof obj.v === 'string' && (!obj.o || obj.o === 'append')) {
+                                                    assembled += obj.v;
+                                                } else if (Array.isArray(obj.v)) {
+                                                    for (const op of obj.v) {
+                                                        if (op && typeof op.v === 'string' && String(op.p || '').includes('/message/content/parts/0')) {
+                                                            if (op.o === 'append') assembled += op.v;
+                                                            else if (op.o === 'replace') assembled = op.v;
+                                                        }
+                                                    }
+                                                }
+                                            } catch (_) {}
+                                        }
+                                        if (assembled.trim().length > 0) {
+                                            WhatsAIWebDriver.onAnswerReady(assembled.trim());
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (_) {
+                            // Fall back seamlessly to DOM composer submission below
+                        }
+                    }
                     async function trustedTapElement(el) {
                         if (!el) return false;
                         el.scrollIntoView({ block: 'center', inline: 'center' });
@@ -921,47 +1049,30 @@ object DirectSubscriptionWebEngine {
                         else editor.value = promptText;
                         editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: promptText, inputType: 'insertText' }));
                     } else {
-                        // Clear existing content cleanly for ProseMirror / ContentEditable
+                        // Proven ClipboardEvent('paste') updates both Gemini Quill & ChatGPT ProseMirror cleanly!
+                        let pastedOk = false;
                         try {
-                            const sel = window.getSelection();
-                            const range = document.createRange();
-                            range.selectNodeContents(editor);
-                            sel.removeAllRanges();
-                            sel.addRange(range);
-                            document.execCommand('delete', false, null);
+                            document.execCommand('selectAll', false, null);
+                            const textDt = new DataTransfer();
+                            textDt.setData('text/plain', promptText);
+                            editor.dispatchEvent(new ClipboardEvent('paste', {
+                                bubbles: true,
+                                cancelable: true,
+                                clipboardData: textDt
+                            }));
+                            await sleep(160);
+                            pastedOk = (editor.innerText || '').trim().length > 3;
                         } catch (_) {}
 
-                        editor.dispatchEvent(new InputEvent('beforeinput', {
-                            bubbles: true,
-                            cancelable: true,
-                            inputType: 'insertText',
-                            data: promptText
-                        }));
-                        let insertedOk = false;
-                        try {
-                            insertedOk = document.execCommand('insertText', false, promptText);
-                        } catch (_) {}
-
-                        if (!insertedOk || (editor.innerText || '').trim().length < 3) {
-                            try {
-                                const textDt = new DataTransfer();
-                                textDt.setData('text/plain', promptText);
-                                editor.dispatchEvent(new ClipboardEvent('paste', {
-                                    bubbles: true,
-                                    cancelable: true,
-                                    clipboardData: textDt
-                                }));
-                            } catch (_) {}
-                        }
-                        if ((editor.innerText || '').trim().length < 3) {
-                            editor.innerHTML = '<p>' + promptText.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</p>';
-                            editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText }));
+                        if (!pastedOk) {
+                            document.execCommand('selectAll', false, null);
+                            document.execCommand('insertText', false, promptText);
                         }
                     }
 
-                    await sleep(200);
+                    await sleep(320);
 
-                    // Step D: Submit message immediately
+                    // Step D: Submit message cleanly (Single trusted tap — NEVER double-click!)
                     const triggerSend = async () => {
                         if (isGemini) {
                             const gemHost = document.querySelector('gem-icon-button.send-button')
@@ -982,25 +1093,23 @@ object DirectSubscriptionWebEngine {
                                 || document.querySelector('button[aria-label*="Send"]:not([disabled])')
                                 || document.querySelector('button[aria-label*="إرسال"]:not([disabled])');
                             if (btn) {
-                                try { btn.click(); } catch (_) {}
                                 await trustedTapElement(btn);
                             } else {
-                                const form = editor.closest('form');
-                                if (form && typeof form.requestSubmit === 'function') {
-                                    try { form.requestSubmit(); } catch (_) {}
-                                }
                                 WhatsAIWebDriver.nativePressEnter();
                             }
                         }
                     };
 
                     await triggerSend();
-                    await sleep(450);
-                    if (getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
+                    await sleep(900);
+                    const alreadyStreaming = isGemini
+                        ? Boolean(document.querySelector('button[aria-label="Stop response"], button[aria-label*="Stop"], button[aria-label*="إيقاف"]'))
+                        : Boolean(document.querySelector('[data-testid="stop-button"], button[aria-label*="Stop streaming"], button[aria-label*="Stop"]'));
+                    if (!alreadyStreaming && getUserNodesCount() === baselineUserCount && !window.__whatsAiLatestWireText) {
                         editor.focus();
                         editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                         WhatsAIWebDriver.nativePressEnter();
-                        await sleep(180);
+                        await sleep(250);
                         await triggerSend();
                     }
 

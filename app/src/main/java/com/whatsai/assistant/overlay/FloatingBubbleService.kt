@@ -212,35 +212,17 @@ class FloatingBubbleService : Service() {
             }
         }
 
-        val shareOfficialBtn = createActionChip("↗ تطبيق رسمي", "#1E293B", "#38BDF8") {
-            if (latestAnswer.isNotBlank()) {
-                val preferGem = !com.whatsai.assistant.ai.NativeAiAppBridge.isAppInstalled(
-                    this,
-                    com.whatsai.assistant.ai.NativeAiAppBridge.CHATGPT_APP_PKG
-                ) || com.whatsai.assistant.ai.NativeAiAppBridge.isAppInstalled(
-                    this,
-                    com.whatsai.assistant.ai.NativeAiAppBridge.GEMINI_APP_PKG
-                )
-                com.whatsai.assistant.ai.NativeAiAppBridge.shareTextToOfficialApp(
-                    context = this,
-                    preferGemini = preferGem,
-                    text = latestAnswer
-                )
-            }
-        }
-
         val minimizeBtn = createActionChip("تصغير", "#182433", "#E2E8F0") {
             setExpanded(false)
         }
 
-        val closeBtn = createActionChip("✕", "#3A1520", "#FDA4AF") {
+        val closeBtn = createActionChip("✕ إغلاق", "#3A1520", "#FDA4AF") {
             removeOverlay()
             stopSelf()
         }
 
         actionsRow.addView(closeBtn)
         actionsRow.addView(minimizeBtn)
-        actionsRow.addView(shareOfficialBtn)
         actionsRow.addView(copyBtn)
 
         card.addView(title)

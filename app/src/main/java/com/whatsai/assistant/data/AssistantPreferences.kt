@@ -18,15 +18,27 @@ data class AssistantSettings(
     val imageSendStrategy: ImageSendStrategy = ImageSendStrategy.AUTO_SMART,
     val conversationThreadMode: ConversationThreadMode = ConversationThreadMode.SAME_CONVERSATION,
     val monitorAllGalleryImages: Boolean = true,
-    val systemPrompt: String = "أنت خبير ذكي لحل الأسئلة والاختبارات. استخرج السؤال بدقة كاملة (مع الخيارات إن وجدت) وأعطِ الإجابة الصحيحة المباشرة والواضحة.",
+    val systemPrompt: String = "أنت خبير سريع لحل الأسئلة. استخرج السؤال باختصار وأعطِ الإجابة الصحيحة المباشرة فوراً.",
     val agents: List<AiAgentProfile> = AiAgentProfile.defaultBuiltInAgents(),
     val activeChatAgentId: String = "builtin_gemini"
 ) {
     fun activeImageAgents(): List<AiAgentProfile> {
-        // Exclusive Single-Agent Execution: Always runs ONLY the 1 selected active agent for maximum speed & zero WebView collision!
-        val selected = agents.firstOrNull { it.isActiveForImages && it.isReady() }
-        if (selected != null) return listOf(selected)
-        return agents.filter { it.isReady() }.take(1)
+        fun isAgentUsable(agent: AiAgentProfile): Boolean {
+            if (agent.isReady()) return true
+            if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                val isGem = agent.id == "builtin_gemini" || agent.protocol == AgentProtocol.GEMINI
+                return com.whatsai.assistant.websession.DirectSubscriptionWebEngine.hasActiveCookies(isGem)
+            }
+            return false
+        }
+
+        val selected = agents.firstOrNull { it.isActiveForImages && isAgentUsable(it) }
+        if (selected != null) return listOf(selected.copy(webSessionConnected = true))
+
+        val firstUsable = agents.firstOrNull { isAgentUsable(it) }
+        if (firstUsable != null) return listOf(firstUsable.copy(webSessionConnected = true))
+
+        return emptyList()
     }
 }
 
@@ -45,38 +57,44 @@ class AssistantPreferences(private val context: Context) {
 
     val settingsFlow: Flow<AssistantSettings> = context.dataStore.data.map { prefs ->
         val modeStr = prefs[KEY_DISPLAY_MODE] ?: DisplayMode.BOTH.name
-        // Default to EXTRACT_TEXT_ONLY or AUTO_SMART? Default EXTRACT_TEXT_ONLY / AUTO_SMART:
-        // Let's default to EXTRACT_TEXT_ONLY? Wait: user asked for ultra-fast replies + keeping the option! Let's keep AUTO_SMART or EXTRACT_TEXT_ONLY selectable, and make both blazing fast!
-        val strategyStr = prefs[KEY_IMAGE_STRATEGY] ?: ImageSendStrategy.EXTRACT_TEXT_ONLY.name
+        val strategyStr = prefs[KEY_IMAGE_STRATEGY] ?: ImageSendStrategy.AUTO_SMART.name
         val threadStr = prefs[KEY_THREAD_MODE] ?: ConversationThreadMode.SAME_CONVERSATION.name
         val agentsJson = prefs[KEY_AGENTS_JSON]
-        val parsedAgents = parseAgents(agentsJson)
-
-        // Ensure at most ONE agent has isActiveForImages = true
-        var foundActive = false
-        val exclusiveAgents = parsedAgents.map { agent ->
-            if (agent.isActiveForImages && !foundActive) {
-                foundActive = true
-                agent
-            } else if (agent.isActiveForImages) {
-                agent.copy(isActiveForImages = false)
+        val parsedAgents = parseAgents(agentsJson).map { agent ->
+            if (agent.authMode == AuthMode.WEB_SUBSCRIPTION && !agent.webSessionConnected) {
+                val isGem = agent.id == "builtin_gemini" || agent.protocol == AgentProtocol.GEMINI
+                if (com.whatsai.assistant.websession.DirectSubscriptionWebEngine.hasActiveCookies(isGem)) {
+                    agent.copy(webSessionConnected = true)
+                } else {
+                    agent
+                }
             } else {
                 agent
             }
+        }
+
+        // Prefer an agent that is BOTH active AND ready so an unconnected agent never shadows a logged-in one!
+        val chosenActiveId = parsedAgents.firstOrNull { it.isActiveForImages && it.isReady() }?.id
+            ?: parsedAgents.firstOrNull { it.isActiveForImages }?.id
+            ?: parsedAgents.firstOrNull { it.isReady() }?.id
+            ?: parsedAgents.firstOrNull()?.id
+
+        val exclusiveAgents = parsedAgents.map { agent ->
+            agent.copy(isActiveForImages = (agent.id == chosenActiveId))
         }
 
         AssistantSettings(
             isEnabled = prefs[KEY_ENABLED] ?: false,
             displayMode = runCatching { DisplayMode.valueOf(modeStr) }.getOrDefault(DisplayMode.BOTH),
             imageSendStrategy = runCatching { ImageSendStrategy.valueOf(strategyStr) }
-                .getOrDefault(ImageSendStrategy.EXTRACT_TEXT_ONLY),
+                .getOrDefault(ImageSendStrategy.AUTO_SMART),
             conversationThreadMode = runCatching { ConversationThreadMode.valueOf(threadStr) }
                 .getOrDefault(ConversationThreadMode.SAME_CONVERSATION),
             monitorAllGalleryImages = prefs[KEY_MONITOR_ALL] ?: true,
             systemPrompt = prefs[KEY_SYSTEM_PROMPT]
                 ?: "أنت خبير سريع لحل الأسئلة. استخرج السؤال باختصار وأعطِ الإجابة الصحيحة المباشرة فوراً.",
             agents = exclusiveAgents,
-            activeChatAgentId = prefs[KEY_CHAT_AGENT_ID] ?: exclusiveAgents.firstOrNull()?.id.orEmpty()
+            activeChatAgentId = prefs[KEY_CHAT_AGENT_ID] ?: chosenActiveId.orEmpty()
         )
     }
 

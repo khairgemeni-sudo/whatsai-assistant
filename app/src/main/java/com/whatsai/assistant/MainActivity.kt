@@ -101,7 +101,6 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.whatsai.assistant.ai.NativeAiAppBridge
 import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AnswerHistoryRepository
 import com.whatsai.assistant.data.AssistantPreferences
@@ -187,7 +186,7 @@ fun WhatsAIMainApp() {
                         Column {
                             Text("WhatsAI Pro", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
                             Text(
-                                text = "إصدار السرعة الفائقة v2.5 Turbo • وكيل نشط منفرد",
+                                text = "الإصدار الخلفي الصامت v2.6 Turbo • بدون مغادرة واتساب",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -417,9 +416,14 @@ private fun ControlHomeTab(
                         .clickable {
                             scope.launch {
                                 prefs.selectExclusiveAgentForImages(agent.id)
+                                if (agent.authMode == com.whatsai.assistant.data.AuthMode.WEB_SUBSCRIPTION) {
+                                    val isGem = agent.id == "builtin_gemini" ||
+                                        agent.protocol == com.whatsai.assistant.data.AgentProtocol.GEMINI
+                                    DirectSubscriptionWebEngine.prewarmSessionInBackground(context, isGem)
+                                }
                                 Toast.makeText(
                                     context,
-                                    "⚡ تم تفعيل ($shortName) وإيقاف بقية النماذج تلقائياً",
+                                    "⚡ يعمل ($shortName) بالخلفية الآن بأقصى سرعة",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             }
@@ -441,9 +445,14 @@ private fun ControlHomeTab(
                                 onClick = {
                                     scope.launch {
                                         prefs.selectExclusiveAgentForImages(agent.id)
+                                        if (agent.authMode == com.whatsai.assistant.data.AuthMode.WEB_SUBSCRIPTION) {
+                                            val isGem = agent.id == "builtin_gemini" ||
+                                                agent.protocol == com.whatsai.assistant.data.AgentProtocol.GEMINI
+                                            DirectSubscriptionWebEngine.prewarmSessionInBackground(context, isGem)
+                                        }
                                         Toast.makeText(
                                             context,
-                                            "⚡ تم تفعيل ($shortName) وإيقاف بقية النماذج تلقائياً",
+                                            "⚡ يعمل ($shortName) بالخلفية الآن بأقصى سرعة",
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
@@ -466,7 +475,7 @@ private fun ControlHomeTab(
                             }
                         }
                         Text(
-                            text = if (isSelected) "نشط الآن ⚡" else "متوقف",
+                            text = if (isSelected) "نشط بالخلفية ⚡" else "متوقف",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = if (isSelected) MaterialTheme.colorScheme.primary
@@ -501,37 +510,6 @@ private fun ControlHomeTab(
                         color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surface
                     )
-                }
-            }
-
-            // Optional 1-tap launch / share to installed official Gemini & ChatGPT Android apps
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        NativeAiAppBridge.shareTextToOfficialApp(
-                            context = context,
-                            preferGemini = true,
-                            text = "أجب باختصار شديد عن السؤال التالي:"
-                        )
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("↗ تطبيق Gemini الرسمي", fontSize = 11.sp)
-                }
-                OutlinedButton(
-                    onClick = {
-                        NativeAiAppBridge.shareTextToOfficialApp(
-                            context = context,
-                            preferGemini = false,
-                            text = "أجب باختصار شديد عن السؤال التالي:"
-                        )
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("↗ تطبيق ChatGPT الرسمي", fontSize = 11.sp)
                 }
             }
         }
