@@ -7,7 +7,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
@@ -33,16 +32,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BookmarkAdded
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Forum
@@ -51,21 +51,14 @@ import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -73,8 +66,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -89,7 +80,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
@@ -101,10 +94,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.whatsai.assistant.data.AgentProtocol
 import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AnswerHistoryRepository
 import com.whatsai.assistant.data.AssistantPreferences
 import com.whatsai.assistant.data.AssistantSettings
+import com.whatsai.assistant.data.AuthMode
 import com.whatsai.assistant.data.ConversationThreadMode
 import com.whatsai.assistant.data.DisplayMode
 import com.whatsai.assistant.data.ImageSendStrategy
@@ -117,10 +112,26 @@ import com.whatsai.assistant.service.WhatsAppNotificationListener
 import com.whatsai.assistant.ui.AgentsAndQuotasTab
 import com.whatsai.assistant.ui.DirectAgentChatTab
 import com.whatsai.assistant.ui.QaVaultTab
+import com.whatsai.assistant.ui.components.GlowingMidnightHeroCard
+import com.whatsai.assistant.ui.components.NeumorphicSoftCard
+import com.whatsai.assistant.ui.components.NeumorphicSquircleTile
+import com.whatsai.assistant.ui.components.NeumorphicWaveBottomBar
+import com.whatsai.assistant.ui.components.NeumorphicWaveTopHeader
+import com.whatsai.assistant.ui.components.RecessedNavySearchBar
+import com.whatsai.assistant.ui.components.SCurveTopSheetShape
 import com.whatsai.assistant.ui.theme.BrandAmber
 import com.whatsai.assistant.ui.theme.BrandCyan
 import com.whatsai.assistant.ui.theme.BrandEmerald
 import com.whatsai.assistant.ui.theme.BrandRose
+import com.whatsai.assistant.ui.theme.InkPrimary
+import com.whatsai.assistant.ui.theme.InkSecondary
+import com.whatsai.assistant.ui.theme.LavenderHighlight
+import com.whatsai.assistant.ui.theme.LavenderShadowDark
+import com.whatsai.assistant.ui.theme.LavenderSheetTop
+import com.whatsai.assistant.ui.theme.LavenderSurface
+import com.whatsai.assistant.ui.theme.NavyDeep
+import com.whatsai.assistant.ui.theme.NavyTop
+import com.whatsai.assistant.ui.theme.PeriwinkleGlow
 import com.whatsai.assistant.ui.theme.WhatsAITheme
 import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
 import kotlinx.coroutines.launch
@@ -141,10 +152,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WhatsAIMainApp() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val prefs = remember { AssistantPreferences(context) }
     val vaultDb = remember { QaVaultDatabase.getInstance(context) }
     val settings by prefs.settingsFlow.collectAsState(initial = AssistantSettings())
@@ -152,91 +163,57 @@ fun WhatsAIMainApp() {
 
     var selectedTab by remember { mutableIntStateOf(0) }
 
+    val activeAgent = remember(settings.agents) {
+        settings.agents.firstOrNull { it.isActiveForImages } ?: settings.agents.firstOrNull()
+    }
+    val activeShortName = activeAgent?.name?.substringBefore(" (") ?: "Gemini Pro"
+
     LaunchedEffect(settings.isEnabled) {
         if (settings.isEnabled) {
             AssistantMonitorService.start(context)
         }
     }
 
+    // Left Screen of Mockup (Dark Top + Light Wave Sheet) on Home/Chat;
+    // Right Screen of Mockup (Light Top + Dark Wave Dock) on Vault!
+    val useDarkTopHeader = selectedTab == 0 || selectedTab == 1
+    val useDarkBottomDock = selectedTab == 2
+
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = LavenderSurface,
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(BrandEmerald, BrandCyan)
-                                    )
-                                )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = null,
-                                tint = androidx.compose.ui.graphics.Color.White,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text("WhatsAI Pro", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
-                            Text(
-                                text = "الإصدار الخلفي الصامت v2.6 Turbo • بدون مغادرة واتساب",
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
+            NeumorphicWaveTopHeader(
+                darkHeader = useDarkTopHeader,
+                isAssistantActive = settings.isEnabled,
+                activeAgentLabel = activeShortName,
+                onCloudClick = { selectedTab = 1 },
+                onAvatarClick = { selectedTab = 1 },
+                onMenuClick = {
+                    selectedTab = (selectedTab + 1) % 4
+                }
             )
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface,
-                tonalElevation = 8.dp
-            ) {
-                val navColors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = MaterialTheme.colorScheme.onPrimary,
-                    selectedTextColor = MaterialTheme.colorScheme.primary,
-                    indicatorColor = MaterialTheme.colorScheme.primary
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    colors = navColors,
-                    icon = { Icon(Icons.Default.PowerSettingsNew, contentDescription = null) },
-                    label = { Text("التحكم") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    colors = navColors,
-                    icon = { Icon(Icons.Default.Hub, contentDescription = null) },
-                    label = { Text("الوكلاء والحدود") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    colors = navColors,
-                    icon = { Icon(Icons.Default.BookmarkAdded, contentDescription = null) },
-                    label = { Text("الأسئلة (${savedQaList.size})") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
-                    colors = navColors,
-                    icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null) },
-                    label = { Text("الدردشة") }
-                )
-            }
+            NeumorphicWaveBottomBar(
+                selectedTab = selectedTab,
+                savedCount = savedQaList.size,
+                isAssistantEnabled = settings.isEnabled,
+                darkModeDock = useDarkBottomDock,
+                onSelectTab = { selectedTab = it },
+                onCenterPowerToggle = {
+                    val turnOn = !settings.isEnabled
+                    scope.launch {
+                        prefs.setEnabled(turnOn)
+                        if (turnOn) {
+                            AssistantMonitorService.start(context)
+                            Toast.makeText(context, "⚡ تم تشغيل المساعد بالخلفية", Toast.LENGTH_SHORT).show()
+                        } else {
+                            AssistantMonitorService.stop(context)
+                            Toast.makeText(context, "تم إيقاف المساعد", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            )
         }
     ) { innerPadding ->
         Box(
@@ -244,7 +221,7 @@ fun WhatsAIMainApp() {
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Full mobile viewport host behind UI so WebView buttons have genuine coordinates for OS MotionEvent tapping!
+            // Hidden mobile viewport host behind UI for WebView session execution
             AndroidView(
                 modifier = Modifier
                     .width(360.dp)
@@ -263,7 +240,10 @@ fun WhatsAIMainApp() {
                 0 -> ControlHomeTab(
                     settings = settings,
                     prefs = prefs,
-                    onJumpToAgents = { selectedTab = 1 }
+                    savedQaCount = savedQaList.size,
+                    onJumpToAgents = { selectedTab = 1 },
+                    onJumpToVault = { selectedTab = 2 },
+                    onJumpToChat = { selectedTab = 3 }
                 )
                 1 -> AgentsAndQuotasTab(
                     settings = settings,
@@ -289,12 +269,16 @@ fun WhatsAIMainApp() {
 private fun ControlHomeTab(
     settings: AssistantSettings,
     prefs: AssistantPreferences,
-    onJumpToAgents: () -> Unit
+    savedQaCount: Int,
+    onJumpToAgents: () -> Unit,
+    onJumpToVault: () -> Unit,
+    onJumpToChat: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val statusMessage by AnswerHistoryRepository.statusMessage.collectAsState()
     val numFmt = remember { NumberFormat.getNumberInstance(Locale.US) }
+    val scrollState = rememberScrollState()
 
     var hasNotificationListener by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
@@ -322,340 +306,473 @@ private fun ControlHomeTab(
         hasMediaAndPostNotif = hasRuntimePermissions(context)
     }
 
+    val activeAgent = remember(settings.agents) {
+        (settings.agents.firstOrNull { it.isActiveForImages } ?: settings.agents.first()).normalizedForToday()
+    }
+    val activeShortName = activeAgent.name.substringBefore(" (")
+
     val warningAgents = remember(settings.agents) {
         settings.agents.map { it.normalizedForToday() }.filter {
             it.isActiveForImages && (it.isNearImageLimit() || it.hasReachedImageLimit())
         }
     }
 
+    val toggleMasterPower: () -> Unit = {
+        val turnOn = !settings.isEnabled
+        scope.launch {
+            prefs.setEnabled(turnOn)
+            if (turnOn) {
+                AssistantMonitorService.start(context)
+                Toast.makeText(context, "⚡ تم تشغيل المساعد بالخلفية", Toast.LENGTH_SHORT).show()
+            } else {
+                AssistantMonitorService.stop(context)
+                Toast.makeText(context, "تم إيقاف المساعد تماماً", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .background(LavenderSurface)
+            .verticalScroll(scrollState)
     ) {
-        // 0. Proactive Advance Warning Banner when any active agent is near or at its Daily Image Limit!
-        if (warningAgents.isNotEmpty()) {
-            ProactiveImageQuotaBanner(warningAgents = warningAgents, onManage = onJumpToAgents)
-        }
-
-        // 1. Master Power ON / OFF Hero Card
-        MasterPowerCard(
-            isEnabled = settings.isEnabled,
-            statusText = statusMessage,
-            onToggle = { turnOn ->
-                scope.launch {
-                    prefs.setEnabled(turnOn)
-                    if (turnOn) {
-                        AssistantMonitorService.start(context)
-                        Toast.makeText(context, "تم تشغيل المساعد الذكي", Toast.LENGTH_SHORT).show()
-                    } else {
-                        AssistantMonitorService.stop(context)
-                        Toast.makeText(context, "تم إيقاف المساعد تماماً", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-        )
-
-        // 2. Smart Image vs Extracted Text Mode + Network Speed & Conversation Thread Selector!
-        SmartImageVsTextStrategyCard(
-            currentStrategy = settings.imageSendStrategy,
-            threadMode = settings.conversationThreadMode,
-            networkTier = networkTier,
-            onSelectStrategy = { strategy ->
-                scope.launch { prefs.setImageSendStrategy(strategy) }
-            },
-            onSelectThreadMode = { mode ->
-                scope.launch { prefs.setConversationThreadMode(mode) }
-            }
-        )
-
-        // 3. Exclusive Single Active Agent Selector (Selecting one automatically stops the other for maximum speed!)
-        StyledSectionCard {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "⚡ النموذج النشط حالياً (وكيل منفرد سريع)",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
-                    color = MaterialTheme.colorScheme.primary
+        // =========================================================================
+        // 1. TOP MIDNIGHT INDIGO ZONE (Exact match to Left Screen of Uploaded UI!)
+        // Recessed Search Pill + Glowing "MyDocs"-style WhatsAI Pro Hero Card
+        // =========================================================================
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(NavyTop, NavyDeep, Color(0xFF0E1128))
+                    )
                 )
-                OutlinedButton(onClick = onJumpToAgents) {
-                    Text("إدارة الاشتراكات", fontSize = 11.sp)
-                }
-            }
-            Text(
-                text = "يعمل نموذج واحد فقط بكامل السرعة بدون أي تداخل — عند اختيار نموذج يتوقف الآخر تلقائياً:",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 56.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            RecessedNavySearchBar(
+                placeholderText = "ابحث في الأسئلة المحفوظة ($savedQaCount سؤال)...",
+                trailingBadge = when (networkTier) {
+                    NetworkSpeedTier.FAST -> "🚀 نت سريع"
+                    NetworkSpeedTier.WEAK -> "📶 نت ضعيف"
+                    NetworkSpeedTier.OFFLINE -> "⚠️ بلا نت"
+                },
+                onClick = onJumpToVault
             )
 
-            settings.agents.forEach { agent ->
-                val clean = agent.normalizedForToday()
-                val shortName = agent.name.substringBefore(" (")
-                val isSelected = agent.isActiveForImages
+            GlowingMidnightHeroCard(
+                title = "WhatsAI Pro",
+                subtitle = "$savedQaCount سؤال محفوظ • $activeShortName (${activeAgent.selectedModel})",
+                statusLine = statusMessage,
+                progressRatio = activeAgent.usageRatio().coerceAtLeast(0.18f),
+                remainingQuotaLabel = "متبقي ${activeAgent.remainingImagesToday()} صورة اليوم",
+                isEnabled = settings.isEnabled,
+                icon = Icons.Default.AutoAwesome,
+                onClick = toggleMasterPower
+            )
+        }
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(
-                            if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                        )
-                        .border(
-                            width = if (isSelected) 1.5.dp else 0.8.dp,
-                            color = if (isSelected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                        .clickable {
+        // =========================================================================
+        // 2. CURVED S-WAVE LAVENDER-ICE NEUMORPHIC SHEET (Overlapping Dark Zone!)
+        // Contains the exact 3x2 Neumorphic Squircle Tile Grid + Detailed Controls
+        // =========================================================================
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset(y = (-42).dp)
+                .shadow(
+                    elevation = 16.dp,
+                    shape = SCurveTopSheetShape,
+                    ambientColor = Color.Black.copy(alpha = 0.25f),
+                    spotColor = LavenderShadowDark
+                )
+                .clip(SCurveTopSheetShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(LavenderSheetTop, LavenderSurface)
+                    )
+                )
+                .padding(start = 20.dp, end = 20.dp, top = 54.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            // Advance Daily Image Limit Warning (if approaching quota)
+            if (warningAgents.isNotEmpty()) {
+                ProactiveImageQuotaBanner(warningAgents = warningAgents, onManage = onJumpToAgents)
+            }
+
+            // ---------------------------------------------------------------------
+            // 3x2 NEUMORPHIC SQUIRCLE QUICK-ACTION TILES (Exact Match to Mockup!)
+            // ---------------------------------------------------------------------
+            val strategyLabel = when (settings.imageSendStrategy) {
+                ImageSendStrategy.AUTO_SMART -> ".تلقائي ذكي"
+                ImageSendStrategy.EXTRACT_TEXT_ONLY -> ".نص سريع"
+                ImageSendStrategy.DIRECT_IMAGE -> ".صورة مباشرة"
+            }
+            val displayLabel = when (settings.displayMode) {
+                DisplayMode.FLOATING_BUBBLE -> ".فقاعة عائمة"
+                DisplayMode.HEADS_UP_NOTIFICATION -> ".إشعار منسدل"
+                DisplayMode.BOTH -> ".فقاعة + إشعار"
+            }
+            val scopeLabel = if (settings.monitorAllGalleryImages) ".كاميرا + واتس" else ".واتساب فقط"
+            val allPermsGranted = hasNotificationListener && hasOverlayPermission && hasMediaAndPostNotif
+
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    // Tile 1: Active AI Model Switcher (Warm Folder Amber Gradient like "Assets")
+                    NeumorphicSquircleTile(
+                        title = activeShortName,
+                        subtitle = ".تبديل الوكيل",
+                        icon = Icons.Default.Hub,
+                        accentColors = listOf(Color(0xFFFFB347), Color(0xFFFF8C00)),
+                        isHighlighted = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val currentIdx = settings.agents.indexOfFirst { it.id == activeAgent.id }
+                            val nextAgent = settings.agents[(currentIdx + 1) % settings.agents.size]
                             scope.launch {
-                                prefs.selectExclusiveAgentForImages(agent.id)
-                                if (agent.authMode == com.whatsai.assistant.data.AuthMode.WEB_SUBSCRIPTION) {
-                                    val isGem = agent.id == "builtin_gemini" ||
-                                        agent.protocol == com.whatsai.assistant.data.AgentProtocol.GEMINI
+                                prefs.selectExclusiveAgentForImages(nextAgent.id)
+                                if (nextAgent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                                    val isGem = nextAgent.id == "builtin_gemini" ||
+                                        nextAgent.protocol == AgentProtocol.GEMINI
                                     DirectSubscriptionWebEngine.prewarmSessionInBackground(context, isGem)
                                 }
                                 Toast.makeText(
                                     context,
-                                    "⚡ يعمل ($shortName) بالخلفية الآن بأقصى سرعة",
+                                    "⚡ تم التحويل إلى ${nextAgent.name.substringBefore(" (")}",
                                     Toast.LENGTH_SHORT
                                 ).show()
                             }
                         }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                    )
+
+                    // Tile 2: Image vs Text OCR Mode (Golden Folder Gradient like "Stuff")
+                    NeumorphicSquircleTile(
+                        title = "وضع الإرسال",
+                        subtitle = strategyLabel,
+                        icon = Icons.Default.Bolt,
+                        accentColors = listOf(Color(0xFFFFA726), Color(0xFFF57C00)),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val next = when (settings.imageSendStrategy) {
+                                ImageSendStrategy.AUTO_SMART -> ImageSendStrategy.EXTRACT_TEXT_ONLY
+                                ImageSendStrategy.EXTRACT_TEXT_ONLY -> ImageSendStrategy.DIRECT_IMAGE
+                                ImageSendStrategy.DIRECT_IMAGE -> ImageSendStrategy.AUTO_SMART
+                            }
+                            scope.launch { prefs.setImageSendStrategy(next) }
+                        }
+                    )
+
+                    // Tile 3: Gallery / WhatsApp Capture Scope (Sky Blue Gradient like "Mountain")
+                    NeumorphicSquircleTile(
+                        title = "التقاط الصور",
+                        subtitle = scopeLabel,
+                        icon = Icons.Default.PhotoLibrary,
+                        accentColors = listOf(Color(0xFF38BDF8), Color(0xFF2563EB)),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            scope.launch {
+                                prefs.setMonitorAllGalleryImages(!settings.monitorAllGalleryImages)
+                            }
+                        }
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
+                    // Tile 4: Instant Bubble/Notification Style (Pink/Coral Waveform Gradient like "Record")
+                    NeumorphicSquircleTile(
+                        title = "ظهور الحل",
+                        subtitle = displayLabel,
+                        icon = Icons.Default.NotificationsActive,
+                        accentColors = listOf(Color(0xFFFF5E9E), Color(0xFFEC4899)),
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val next = when (settings.displayMode) {
+                                DisplayMode.BOTH -> DisplayMode.FLOATING_BUBBLE
+                                DisplayMode.FLOATING_BUBBLE -> DisplayMode.HEADS_UP_NOTIFICATION
+                                DisplayMode.HEADS_UP_NOTIFICATION -> DisplayMode.BOTH
+                            }
+                            scope.launch { prefs.setDisplayMode(next) }
+                        }
+                    )
+
+                    // Tile 5: Saved Q&A Vault (Teal/Cyan Chart Gradient like "Results")
+                    NeumorphicSquircleTile(
+                        title = "بنك الأسئلة",
+                        subtitle = ".$savedQaCount محفوظ",
+                        icon = Icons.Default.BookmarkAdded,
+                        accentColors = listOf(Color(0xFF2DD4BF), Color(0xFF0284C7)),
+                        modifier = Modifier.weight(1f),
+                        onClick = onJumpToVault
+                    )
+
+                    // Tile 6: Direct Chat / Instant Demo Test (Royal Violet Gradient like "Project")
+                    NeumorphicSquircleTile(
+                        title = "الدردشة الحية",
+                        subtitle = if (allPermsGranted) ".جاهز للرد" else ".تحقق الصلاحيات",
+                        icon = Icons.AutoMirrored.Filled.Chat,
+                        accentColors = listOf(Color(0xFF7C3AED), Color(0xFF4F46E5)),
+                        modifier = Modifier.weight(1f),
+                        onClick = onJumpToChat
+                    )
+                }
+            }
+
+            // ---------------------------------------------------------------------
+            // EXCLUSIVE SINGLE ACTIVE AGENT SELECTOR (Neumorphic Radio Cards)
+            // ---------------------------------------------------------------------
+            NeumorphicSoftCard {
+                Row(
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "⚡ النموذج النشط بالخلفية (وكيل منفرد)",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp,
+                        color = InkPrimary
+                    )
+                    OutlinedButton(onClick = onJumpToAgents) {
+                        Text("الاشتراكات", fontSize = 11.sp)
+                    }
+                }
+                Text(
+                    text = "يعمل نموذج واحد فقط بالخلفية بأقصى سرعة وأنت داخل واتساب — عند اختيار نموذج يتوقف الآخر تلقائياً:",
+                    fontSize = 12.sp,
+                    color = InkSecondary
+                )
+
+                settings.agents.forEach { agent ->
+                    val clean = agent.normalizedForToday()
+                    val shortName = agent.name.substringBefore(" (")
+                    val isSelected = agent.isActiveForImages
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(
+                                if (isSelected) PeriwinkleGlow.copy(alpha = 0.11f)
+                                else LavenderSurface.copy(alpha = 0.7f)
+                            )
+                            .border(
+                                width = if (isSelected) 1.6.dp else 1.dp,
+                                color = if (isSelected) PeriwinkleGlow else LavenderHighlight,
+                                shape = RoundedCornerShape(18.dp)
+                            )
+                            .clickable {
+                                scope.launch {
+                                    prefs.selectExclusiveAgentForImages(agent.id)
+                                    if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                                        val isGem = agent.id == "builtin_gemini" ||
+                                            agent.protocol == AgentProtocol.GEMINI
+                                        DirectSubscriptionWebEngine.prewarmSessionInBackground(context, isGem)
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        "⚡ يعمل ($shortName) بالخلفية الآن بأقصى سرعة",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            RadioButton(
-                                selected = isSelected,
-                                onClick = {
-                                    scope.launch {
-                                        prefs.selectExclusiveAgentForImages(agent.id)
-                                        if (agent.authMode == com.whatsai.assistant.data.AuthMode.WEB_SUBSCRIPTION) {
-                                            val isGem = agent.id == "builtin_gemini" ||
-                                                agent.protocol == com.whatsai.assistant.data.AgentProtocol.GEMINI
-                                            DirectSubscriptionWebEngine.prewarmSessionInBackground(context, isGem)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = {
+                                        scope.launch {
+                                            prefs.selectExclusiveAgentForImages(agent.id)
+                                            if (agent.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                                                val isGem = agent.id == "builtin_gemini" ||
+                                                    agent.protocol == AgentProtocol.GEMINI
+                                                DirectSubscriptionWebEngine.prewarmSessionInBackground(context, isGem)
+                                            }
+                                            Toast.makeText(
+                                                context,
+                                                "⚡ يعمل ($shortName) بالخلفية الآن بأقصى سرعة",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         }
-                                        Toast.makeText(
-                                            context,
-                                            "⚡ يعمل ($shortName) بالخلفية الآن بأقصى سرعة",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
                                     }
-                                }
-                            )
-                            Column {
-                                Text(
-                                    text = buildString {
-                                        append(if (agent.isReady()) "🟢 " else "⚪ ")
-                                        append(shortName)
-                                    },
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.5.sp
                                 )
-                                Text(
-                                    text = "النموذج: ${agent.selectedModel}",
-                                    fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                Column {
+                                    Text(
+                                        text = buildString {
+                                            append(if (agent.isReady()) "🟢 " else "⚪ ")
+                                            append(shortName)
+                                        },
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.5.sp,
+                                        color = InkPrimary
+                                    )
+                                    Text(
+                                        text = "النموذج: ${agent.selectedModel}",
+                                        fontSize = 11.sp,
+                                        color = InkSecondary
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (isSelected) "نشط بالخلفية ⚡" else "متوقف",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (isSelected) PeriwinkleGlow else InkSecondary
+                            )
+                        }
+
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "توكن: ${numFmt.format(clean.tokensUsedToday)} / ${numFmt.format(clean.dailyTokenLimit)}",
+                                fontSize = 11.sp,
+                                color = InkSecondary
+                            )
+                            Text(
+                                text = "صور اليوم: ${clean.imagesSentToday}/${clean.dailyImageLimit}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (clean.hasReachedImageLimit()) BrandRose
+                                else if (clean.isNearImageLimit()) BrandAmber
+                                else PeriwinkleGlow
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { clean.usageRatio() },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = PeriwinkleGlow,
+                            trackColor = LavenderSurface
+                        )
+                    }
+                }
+            }
+
+            // ---------------------------------------------------------------------
+            // SMART IMAGE VS EXTRACTED TEXT STRATEGY CARD
+            // ---------------------------------------------------------------------
+            SmartImageVsTextStrategyCard(
+                currentStrategy = settings.imageSendStrategy,
+                threadMode = settings.conversationThreadMode,
+                networkTier = networkTier,
+                onSelectStrategy = { strategy ->
+                    scope.launch { prefs.setImageSendStrategy(strategy) }
+                },
+                onSelectThreadMode = { mode ->
+                    scope.launch { prefs.setConversationThreadMode(mode) }
+                }
+            )
+
+            // ---------------------------------------------------------------------
+            // PERMISSIONS CHECKLIST CARD
+            // ---------------------------------------------------------------------
+            PermissionsChecklistCard(
+                hasNotificationAccess = hasNotificationListener,
+                hasOverlay = hasOverlayPermission,
+                hasRuntimePerms = hasMediaAndPostNotif,
+                onRequestNotificationAccess = {
+                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                },
+                onRequestOverlay = {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                },
+                onRequestRuntimePerms = {
+                    val perms = buildList {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            add(Manifest.permission.POST_NOTIFICATIONS)
+                            add(Manifest.permission.READ_MEDIA_IMAGES)
+                        } else {
+                            add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                        }
+                    }.toTypedArray()
+                    permissionLauncher.launch(perms)
+                }
+            )
+
+            // ---------------------------------------------------------------------
+            // SYSTEM PROMPT & INSTANT BACKGROUND DEMO TEST CARD
+            // ---------------------------------------------------------------------
+            NeumorphicSoftCard {
+                Text(
+                    text = "⚙️ توجيهات الحل واختبار الخلفية الفوري",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    color = InkPrimary
+                )
+                OutlinedTextField(
+                    value = promptInput,
+                    onValueChange = { promptInput = it },
+                    label = { Text("تعليمات استخراج السؤال والإجابة الصحيحة") },
+                    minLines = 2,
+                    maxLines = 4,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                prefs.setSystemPrompt(promptInput)
+                                Toast.makeText(context, "تم حفظ التعليمات", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("حفظ التعليمات", fontWeight = FontWeight.Bold)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                prefs.setSystemPrompt(promptInput)
+                                prefs.setEnabled(true)
+                                val demoBitmap = createSampleQuestionBitmap()
+                                ImageQuestionPipeline.processIncomingWhatsAppImage(
+                                    context = context,
+                                    bitmap = demoBitmap,
+                                    senderName = "اختبار فوري",
+                                    sourceKey = "demo_${System.currentTimeMillis()}"
                                 )
                             }
-                        }
-                        Text(
-                            text = if (isSelected) "نشط بالخلفية ⚡" else "متوقف",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = if (isSelected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
+                        },
+                        shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text(
-                            text = "توكن اليوم: ${numFmt.format(clean.tokensUsedToday)} / ${numFmt.format(clean.dailyTokenLimit)}",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "صور اليوم: ${clean.imagesSentToday}/${clean.dailyImageLimit}",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (clean.hasReachedImageLimit()) BrandRose
-                            else if (clean.isNearImageLimit()) BrandAmber
-                            else BrandCyan
-                        )
+                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("اختبار فوري")
                     }
-                    LinearProgressIndicator(
-                        progress = { clean.usageRatio() },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surface
-                    )
                 }
             }
-        }
-
-        // 4. Image Detection Scope (Camera + Gallery + WhatsApp vs WhatsApp Only)
-        StyledSectionCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Default.PhotoLibrary,
-                    contentDescription = null,
-                    tint = BrandCyan
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "نطاق التقاط الصور المضافة بعد التشغيل",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
-                )
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                FilterChip(
-                    selected = settings.monitorAllGalleryImages,
-                    onClick = { scope.launch { prefs.setMonitorAllGalleryImages(true) } },
-                    label = { Text("الكاميرا + واتساب + المعرض", fontSize = 12.sp) }
-                )
-                FilterChip(
-                    selected = !settings.monitorAllGalleryImages,
-                    onClick = { scope.launch { prefs.setMonitorAllGalleryImages(false) } },
-                    label = { Text("واتساب فقط", fontSize = 12.sp) }
-                )
-            }
-        }
-
-        // 5. Display Mode Card (Heads-Up Notification vs Floating Bubble vs Both)
-        DisplayModeCard(
-            currentMode = settings.displayMode,
-            onSelectMode = { mode ->
-                scope.launch { prefs.setDisplayMode(mode) }
-            }
-        )
-
-        // 6. Permissions Checklist Card
-        PermissionsChecklistCard(
-            hasNotificationAccess = hasNotificationListener,
-            hasOverlay = hasOverlayPermission,
-            hasRuntimePerms = hasMediaAndPostNotif,
-            onRequestNotificationAccess = {
-                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            },
-            onRequestOverlay = {
-                context.startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:${context.packageName}")
-                    )
-                )
-            },
-            onRequestRuntimePerms = {
-                val perms = buildList {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        add(Manifest.permission.POST_NOTIFICATIONS)
-                        add(Manifest.permission.READ_MEDIA_IMAGES)
-                    } else {
-                        add(Manifest.permission.READ_EXTERNAL_STORAGE)
-                    }
-                }.toTypedArray()
-                permissionLauncher.launch(perms)
-            }
-        )
-
-        // 7. Custom System Prompt & Live Multi-Agent Arabic Question Test
-        StyledSectionCard {
-            Text(
-                text = "⚙️ توجيهات الحل واختبار العربية/الإنجليزية الفوري",
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
-                color = MaterialTheme.colorScheme.primary
-            )
-            OutlinedTextField(
-                value = promptInput,
-                onValueChange = { promptInput = it },
-                label = { Text("تعليمات استخراج السؤال والإجابة الصحيحة") },
-                minLines = 2,
-                maxLines = 4,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            prefs.setSystemPrompt(promptInput)
-                            Toast.makeText(context, "تم حفظ التعليمات", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("حفظ التعليمات", fontWeight = FontWeight.Bold)
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            prefs.setSystemPrompt(promptInput)
-                            prefs.setEnabled(true)
-                            val demoBitmap = createSampleQuestionBitmap()
-                            ImageQuestionPipeline.processIncomingWhatsAppImage(
-                                context = context,
-                                bitmap = demoBitmap,
-                                senderName = "اختبار فوري",
-                                sourceKey = "demo_${System.currentTimeMillis()}"
-                            )
-                        }
-                    }
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("اختبار سؤال فوري")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StyledSectionCard(
-    content: @Composable () -> Unit
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(20.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(20.dp))
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            content()
         }
     }
 }
@@ -665,39 +782,28 @@ private fun ProactiveImageQuotaBanner(
     warningAgents: List<AiAgentProfile>,
     onManage: () -> Unit
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = BrandAmber.copy(alpha = 0.14f)),
-        shape = RoundedCornerShape(18.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.2.dp, BrandAmber, RoundedCornerShape(18.dp))
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.WarningAmber, contentDescription = null, tint = BrandAmber)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "تنبيه مسبق لحد إرسال الصور اليومي",
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 14.sp,
-                    color = BrandAmber
-                )
+    NeumorphicSoftCard(cornerRadius = 20.dp) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.WarningAmber, contentDescription = null, tint = BrandAmber)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "تنبيه مسبق لحد إرسال الصور اليومي",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 14.sp,
+                color = BrandAmber
+            )
+        }
+        warningAgents.forEach { agent ->
+            val shortName = agent.name.substringBefore(" (")
+            val msg = when {
+                agent.imageUploadBlockedToday -> "• $shortName: توقف عن قبول رفع الصور اليوم — يعمل الآن تلقائياً باستخراج النص العربي/الإنجليزي وإرساله بالخلفية!"
+                agent.hasReachedImageLimit() -> "• $shortName: وصل للحد اليومي (${agent.dailyImageLimit} صورة) — حوّل تلقائياً إلى إرسال النصوص المستخرجة."
+                else -> "• $shortName: اقترب من الحد اليومي للصور (متبقي ${agent.remainingImagesToday()} من ${agent.dailyImageLimit})، وبعدها سيتحول تلقائياً للنصوص."
             }
-            warningAgents.forEach { agent ->
-                val shortName = agent.name.substringBefore(" (")
-                val msg = when {
-                    agent.imageUploadBlockedToday -> "• $shortName: توقف عن قبول رفع الصور اليوم — يعمل الآن تلقائياً باستخراج النص العربي/الإنجليزي وإرساله بدون توقف!"
-                    agent.hasReachedImageLimit() -> "• $shortName: وصل للحد اليومي (${agent.dailyImageLimit} صورة) — حوّل تلقائياً إلى إرسال النصوص المستخرجة."
-                    else -> "• $shortName: اقترب من الحد اليومي للصور (متبقي ${agent.remainingImagesToday()} من ${agent.dailyImageLimit})، وبعدها سيتحول تلقائياً للنصوص."
-                }
-                Text(text = msg, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
-            }
-            OutlinedButton(onClick = onManage, modifier = Modifier.align(Alignment.End)) {
-                Text("تعديل سقف الصور", fontSize = 11.sp)
-            }
+            Text(text = msg, fontSize = 12.sp, color = InkPrimary)
+        }
+        OutlinedButton(onClick = onManage, modifier = Modifier.align(Alignment.End)) {
+            Text("تعديل سقف الصور", fontSize = 11.sp)
         }
     }
 }
@@ -711,19 +817,20 @@ private fun SmartImageVsTextStrategyCard(
     onSelectStrategy: (ImageSendStrategy) -> Unit,
     onSelectThreadMode: (ConversationThreadMode) -> Unit
 ) {
-    StyledSectionCard {
+    NeumorphicSoftCard {
         Row(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = BrandCyan)
+                Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = PeriwinkleGlow)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = "وضع إرسال الصور أم استخراج النص",
                     fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
+                    fontSize = 15.sp,
+                    color = InkPrimary
                 )
             }
 
@@ -747,12 +854,12 @@ private fun SmartImageVsTextStrategyCard(
             FilterChip(
                 selected = currentStrategy == ImageSendStrategy.AUTO_SMART,
                 onClick = { onSelectStrategy(ImageSendStrategy.AUTO_SMART) },
-                label = { Text("⚡ تلقائي ذكي (صورة مع السريع / نص مع الضعيف أو انتهاء الحد)", fontSize = 11.sp) }
+                label = { Text("⚡ تلقائي ذكي (صورة مع السريع / نص مع الضعيف)", fontSize = 11.sp) }
             )
             FilterChip(
                 selected = currentStrategy == ImageSendStrategy.EXTRACT_TEXT_ONLY,
                 onClick = { onSelectStrategy(ImageSendStrategy.EXTRACT_TEXT_ONLY) },
-                label = { Text("📝 استخراج النص وإرساله دائماً (فائق السرعة)", fontSize = 11.sp) }
+                label = { Text("📝 استخراج النص دائماً (فائق السرعة)", fontSize = 11.sp) }
             )
             FilterChip(
                 selected = currentStrategy == ImageSendStrategy.DIRECT_IMAGE,
@@ -761,16 +868,14 @@ private fun SmartImageVsTextStrategyCard(
             )
         }
 
-        Spacer(modifier = Modifier.height(2.dp))
-
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.Forum, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(18.dp))
+            Icon(Icons.Default.Forum, contentDescription = null, tint = PeriwinkleGlow, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
             Text(
                 text = "إرسال الأسئلة والنصوص في:",
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = InkSecondary
             )
         }
 
@@ -793,143 +898,6 @@ private fun SmartImageVsTextStrategyCard(
 }
 
 @Composable
-private fun MasterPowerCard(
-    isEnabled: Boolean,
-    statusText: String,
-    onToggle: (Boolean) -> Unit
-) {
-    val gradientColors = if (isEnabled) {
-        listOf(
-            androidx.compose.ui.graphics.Color(0xFF065F46),
-            androidx.compose.ui.graphics.Color(0xFF0F293A),
-            MaterialTheme.colorScheme.surface
-        )
-    } else {
-        listOf(
-            MaterialTheme.colorScheme.surfaceVariant,
-            MaterialTheme.colorScheme.surface
-        )
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
-            .background(Brush.linearGradient(gradientColors))
-            .border(
-                width = 1.6.dp,
-                color = if (isEnabled) BrandEmerald else MaterialTheme.colorScheme.outline,
-                shape = RoundedCornerShape(24.dp)
-            )
-            .clickable { onToggle(!isEnabled) }
-            .padding(20.dp)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isEnabled) Brush.linearGradient(listOf(BrandEmerald, BrandCyan))
-                            else Brush.linearGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.surface,
-                                    MaterialTheme.colorScheme.surface
-                                )
-                            )
-                        )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PowerSettingsNew,
-                        contentDescription = null,
-                        tint = if (isEnabled) androidx.compose.ui.graphics.Color.White
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(30.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(14.dp))
-                Column {
-                    Text(
-                        text = if (isEnabled) "المساعد الذكي نشط (ON)" else "المساعد متوقف (OFF)",
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = statusText,
-                        fontSize = 12.sp,
-                        color = if (isEnabled) MaterialTheme.colorScheme.onPrimaryContainer
-                        else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            Switch(
-                checked = isEnabled,
-                onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = androidx.compose.ui.graphics.Color.White,
-                    checkedTrackColor = BrandEmerald
-                )
-            )
-        }
-    }
-}
-
-@Composable
-private fun DisplayModeCard(
-    currentMode: DisplayMode,
-    onSelectMode: (DisplayMode) -> Unit
-) {
-    StyledSectionCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = Icons.Default.NotificationsActive,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "طريقة ظهور السؤال والإجابة فوراً",
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterChip(
-                selected = currentMode == DisplayMode.HEADS_UP_NOTIFICATION,
-                onClick = { onSelectMode(DisplayMode.HEADS_UP_NOTIFICATION) },
-                label = { Text("إشعار منسدل") }
-            )
-            FilterChip(
-                selected = currentMode == DisplayMode.FLOATING_BUBBLE,
-                onClick = { onSelectMode(DisplayMode.FLOATING_BUBBLE) },
-                label = { Text("فقاعة عائمة") }
-            )
-            FilterChip(
-                selected = currentMode == DisplayMode.BOTH,
-                onClick = { onSelectMode(DisplayMode.BOTH) },
-                label = { Text("الاثنان معاً") }
-            )
-        }
-    }
-}
-
-@Composable
 private fun PermissionsChecklistCard(
     hasNotificationAccess: Boolean,
     hasOverlay: Boolean,
@@ -938,18 +906,19 @@ private fun PermissionsChecklistCard(
     onRequestOverlay: () -> Unit,
     onRequestRuntimePerms: () -> Unit
 ) {
-    StyledSectionCard {
+    NeumorphicSoftCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
                 imageVector = Icons.Default.Security,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
+                tint = PeriwinkleGlow
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = "الصلاحيات المطلوبة للعمل التلقائي",
+                text = "الصلاحيات المطلوبة للعمل بالخلفية",
                 fontWeight = FontWeight.Bold,
-                fontSize = 15.sp
+                fontSize = 15.sp,
+                color = InkPrimary
             )
         }
 
@@ -959,7 +928,7 @@ private fun PermissionsChecklistCard(
             onClick = onRequestNotificationAccess
         )
         PermissionRow(
-            title = "2. الفقاعة العائمة فوق التطبيقات",
+            title = "2. الفقاعة العائمة والعمل الخلفي فوق واتساب",
             granted = hasOverlay,
             onClick = onRequestOverlay
         )
@@ -982,13 +951,15 @@ private fun PermissionRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+            .clip(RoundedCornerShape(16.dp))
+            .background(LavenderSurface.copy(alpha = 0.75f))
+            .border(1.dp, LavenderHighlight, RoundedCornerShape(16.dp))
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
         Text(
             text = title,
-            fontSize = 13.sp,
+            fontSize = 12.5.sp,
+            color = InkPrimary,
             modifier = Modifier.weight(1f)
         )
         if (granted) {
@@ -996,16 +967,17 @@ private fun PermissionRow(
                 Icon(
                     imageVector = Icons.Default.CheckCircle,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = BrandEmerald,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(4.dp))
-                Text("مفعّل", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("مفعّل", color = BrandEmerald, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
         } else {
             Button(
                 onClick = onClick,
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = PeriwinkleGlow)
             ) {
                 Text("تفعيل", fontSize = 12.sp, fontWeight = FontWeight.Bold)
             }
@@ -1041,9 +1013,9 @@ private fun hasRuntimePermissions(context: Context): Boolean {
 private fun createSampleQuestionBitmap(): Bitmap {
     val bmp = Bitmap.createBitmap(860, 360, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
-    canvas.drawColor(Color.WHITE)
+    canvas.drawColor(android.graphics.Color.WHITE)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.BLACK
+        color = android.graphics.Color.BLACK
         textSize = 36f
     }
     canvas.drawText("سؤال: ما هي عاصمة اليمن؟", 50f, 125f, paint)

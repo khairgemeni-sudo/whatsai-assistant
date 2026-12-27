@@ -68,10 +68,21 @@ import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.AssistantPreferences
 import com.whatsai.assistant.data.AssistantSettings
 import com.whatsai.assistant.data.AuthMode
+import com.whatsai.assistant.ui.components.GlowingMidnightHeroCard
+import com.whatsai.assistant.ui.components.SCurveTopSheetShape
+import com.whatsai.assistant.ui.theme.LavenderShadowDark
+import com.whatsai.assistant.ui.theme.LavenderSheetTop
+import com.whatsai.assistant.ui.theme.LavenderSurface
+import com.whatsai.assistant.ui.theme.NavyDeep
+import com.whatsai.assistant.ui.theme.NavyTop
 import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 
 @Composable
 fun AgentsAndQuotasTab(
@@ -164,130 +175,174 @@ fun AgentsAndQuotasTab(
         )
     }
 
+    val totalUsed = settings.agents.sumOf { it.normalizedForToday().tokensUsedToday }
+    val totalCeiling = settings.agents.sumOf { it.normalizedForToday().dailyTokenLimit }.coerceAtLeast(1L)
+    val totalRatio = (totalUsed.toFloat() / totalCeiling.toFloat()).coerceIn(0.08f, 1f)
+    val activeNow = settings.agents.firstOrNull { it.isActiveForImages } ?: settings.agents.first()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(LavenderSurface)
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Global Token Usage Overview Bar across all connected agents
-        TotalQuotaSummaryCard(agents = settings.agents)
-
-        // Direct Zero-Fee Consumer Subscription Card (Gemini Pro & ChatGPT Plus)
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(18.dp),
+        // Upper Midnight Indigo Hero Section (Matching Uploaded UI!)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .border(1.2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(18.dp))
-        ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Verified,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "💎 استخدام اشتراكك الشخصي المباشر (0$ رسوم API — بدون مفاتيح!)",
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 15.sp,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-
-                Text(
-                    text = "سجّل دخولك مباشرة إلى حسابك العادي في (gemini.google.com) و (chatgpt.com) من داخل التطبيق ليعمل المساعد على باقة Gemini Pro و ChatGPT Plus الخاصة بك مباشرة بدون أي مفاتيح API أو نفقات إضافية!",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                .background(
+                    Brush.verticalGradient(listOf(NavyTop, NavyDeep, Color(0xFF0E1128)))
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = { showGeminiDirectLogin = true },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("اشتراك Gemini Pro", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-
-                    Button(
-                        onClick = { showChatGptDirectLogin = true },
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("اشتراك ChatGPT Plus", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
+                .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 54.dp)
+        ) {
+            GlowingMidnightHeroCard(
+                title = "الوكلاء والحدود",
+                subtitle = "النموذج النشط: ${activeNow.name.substringBefore(" (")} • ${activeNow.selectedModel}",
+                statusLine = "استخدم اشتراكك الشخصي المباشر في Gemini Pro و ChatGPT Plus بالخلفية بدون مفاتيح API أو رسوم إضافية.",
+                progressRatio = totalRatio,
+                remainingQuotaLabel = "متبقي ${activeNow.remainingImagesToday()} صورة اليوم",
+                isEnabled = activeNow.isReady(),
+                icon = Icons.Default.Hub,
+                onClick = {
+                    if (activeNow.id == "builtin_gemini") showGeminiDirectLogin = true
+                    else if (activeNow.id == "builtin_openai") showChatGptDirectLogin = true
                 }
-            }
+            )
         }
 
-        // Individual Agent Cards
-        settings.agents.forEach { agent ->
-            AgentProfileCard(
-                agent = agent,
-                aiClient = aiClient,
-                onOpenDirectSubscriptionLogin = {
-                    if (agent.id == "builtin_gemini") {
-                        showGeminiDirectLogin = true
-                    } else if (agent.id == "builtin_openai") {
-                        showChatGptDirectLogin = true
+        // Curved S-Wave Lavender-Ice Neumorphic Sheet
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset(y = (-40).dp)
+                .shadow(
+                    elevation = 14.dp,
+                    shape = SCurveTopSheetShape,
+                    ambientColor = Color.Black.copy(alpha = 0.22f),
+                    spotColor = LavenderShadowDark
+                )
+                .clip(SCurveTopSheetShape)
+                .background(Brush.verticalGradient(listOf(LavenderSheetTop, LavenderSurface)))
+                .padding(start = 16.dp, end = 16.dp, top = 48.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Direct Zero-Fee Consumer Subscription Card (Gemini Pro & ChatGPT Plus)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.4.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Verified,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "💎 اشتراكك الشخصي المباشر (0$ رسوم API — بالخلفية!)",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 14.5.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
                     }
-                },
-                onSaveAgent = { updated ->
-                    scope.launch {
-                        prefs.upsertAgent(updated)
-                        Toast.makeText(context, "تم حفظ إعدادات ${updated.name}", Toast.LENGTH_SHORT).show()
-                    }
-                },
-                onResetTokens = {
-                    scope.launch { prefs.resetTodayTokens(agent.id) }
-                },
-                onDelete = if (agent.id != "builtin_gemini" && agent.id != "builtin_openai") {
-                    {
-                        scope.launch {
-                            prefs.deleteCustomAgent(agent.id)
-                            Toast.makeText(context, "تم حذف الموقع المخصص", Toast.LENGTH_SHORT).show()
+
+                    Text(
+                        text = "سجّل دخولك مرة واحدة لحسابك في Gemini Pro أو ChatGPT Plus ليعمل المساعد بالخلفية بصمت وسرعة فائقة وأنت داخل واتساب!",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { showGeminiDirectLogin = true },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("اشتراك Gemini Pro", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+
+                        Button(
+                            onClick = { showChatGptDirectLogin = true },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("اشتراك ChatGPT Plus", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
-                } else null
-            )
-        }
-
-        // Optional External Website / Provider via URL + Key (kept cleanly separate for external sites!)
-        if (!showAddProviderForm) {
-            OutlinedButton(
-                onClick = { showAddProviderForm = true },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Icon(Icons.Default.Add, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("إضافة موقع خارجي آخر (الرابط + المفتاح + جلب النماذج تلقائياً)", fontWeight = FontWeight.Bold)
+                }
             }
-        } else {
-            AddCustomProviderCard(
-                aiClient = aiClient,
-                onAdded = { newAgent ->
-                    scope.launch {
-                        prefs.upsertAgent(newAgent)
-                        showAddProviderForm = false
-                        Toast.makeText(context, "تمت إضافة ${newAgent.name} وجلب ${newAgent.availableModels.size} نموذج!", Toast.LENGTH_LONG).show()
-                    }
-                },
-                onCancel = { showAddProviderForm = false }
-            )
+
+            // Individual Agent Cards
+            settings.agents.forEach { agent ->
+                AgentProfileCard(
+                    agent = agent,
+                    aiClient = aiClient,
+                    onOpenDirectSubscriptionLogin = {
+                        if (agent.id == "builtin_gemini") {
+                            showGeminiDirectLogin = true
+                        } else if (agent.id == "builtin_openai") {
+                            showChatGptDirectLogin = true
+                        }
+                    },
+                    onSaveAgent = { updated ->
+                        scope.launch {
+                            prefs.upsertAgent(updated)
+                            Toast.makeText(context, "تم حفظ إعدادات ${updated.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onResetTokens = {
+                        scope.launch { prefs.resetTodayTokens(agent.id) }
+                    },
+                    onDelete = if (agent.id != "builtin_gemini" && agent.id != "builtin_openai") {
+                        {
+                            scope.launch {
+                                prefs.deleteCustomAgent(agent.id)
+                                Toast.makeText(context, "تم حذف الموقع المخصص", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    } else null
+                )
+            }
+
+            // Optional External Website / Provider via URL + Key
+            if (!showAddProviderForm) {
+                OutlinedButton(
+                    onClick = { showAddProviderForm = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("إضافة موقع خارجي آخر (الرابط + المفتاح + جلب النماذج)", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                AddCustomProviderCard(
+                    aiClient = aiClient,
+                    onAdded = { newAgent ->
+                        scope.launch {
+                            prefs.upsertAgent(newAgent)
+                            showAddProviderForm = false
+                            Toast.makeText(context, "تمت إضافة ${newAgent.name} وجلب ${newAgent.availableModels.size} نموذج!", Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    onCancel = { showAddProviderForm = false }
+                )
+            }
         }
     }
 }

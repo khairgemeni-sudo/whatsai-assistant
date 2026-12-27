@@ -147,7 +147,7 @@ class FloatingBubbleService : Service() {
             gravity = Gravity.END
         }
 
-        // 1. Modern Gradient Pill Floating Badge
+        // 1. Sculpted Periwinkle-Indigo Pill Floating Badge (matching the new UI palette!)
         val badge = TextView(this).apply {
             text = "✨ WhatsAI"
             setTextColor(Color.WHITE)
@@ -156,28 +156,28 @@ class FloatingBubbleService : Service() {
             setPadding(dp(18), dp(11), dp(18), dp(11))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#059669"), Color.parseColor("#0891B2"))
+                intArrayOf(Color.parseColor("#5D6BFF"), Color.parseColor("#232952"))
             ).apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(30).toFloat()
-                setStroke(dp(2), Color.parseColor("#34D399"))
+                setStroke(dp(2), Color.parseColor("#838FFF"))
             }
-            elevation = dp(12).toFloat()
+            elevation = dp(14).toFloat()
         }
 
-        // 2. Royal Midnight Glass Answer Card right over WhatsApp
+        // 2. Glowing Midnight Indigo Answer Card right over WhatsApp (matching MyDocs glowing card!)
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(16), dp(18), dp(16))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.parseColor("#F5101924"), Color.parseColor("#F5070D14"))
+                intArrayOf(Color.parseColor("#F7232952"), Color.parseColor("#F7141833"))
             ).apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(22).toFloat()
-                setStroke(dp(1), Color.parseColor("#34D399"))
+                cornerRadius = dp(26).toFloat()
+                setStroke(dp(2), Color.parseColor("#6B78FF"))
             }
-            elevation = dp(14).toFloat()
+            elevation = dp(16).toFloat()
             layoutParams = LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
             }
@@ -185,13 +185,13 @@ class FloatingBubbleService : Service() {
 
         val title = TextView(this).apply {
             text = "✨ الإجابة الذكية الفورية"
-            setTextColor(Color.parseColor("#34D399"))
+            setTextColor(Color.parseColor("#838FFF"))
             textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
         }
 
         val body = TextView(this).apply {
-            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextColor(Color.parseColor("#F6F8FF"))
             textSize = 14f
             setLineSpacing(dp(3).toFloat(), 1.08f)
             maxLines = 12
@@ -204,7 +204,7 @@ class FloatingBubbleService : Service() {
             gravity = Gravity.END
         }
 
-        val copyBtn = createActionChip("📋 نسخ الحل", "#10B981", "#022C22") {
+        val copyBtn = createActionChip("📋 نسخ الحل", "#5D6BFF", "#FFFFFF") {
             if (latestAnswer.isNotBlank()) {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("WhatsAI Answer", latestAnswer))
@@ -212,11 +212,11 @@ class FloatingBubbleService : Service() {
             }
         }
 
-        val minimizeBtn = createActionChip("تصغير", "#182433", "#E2E8F0") {
+        val minimizeBtn = createActionChip("تصغير", "#283063", "#E5E9F8") {
             setExpanded(false)
         }
 
-        val closeBtn = createActionChip("✕ إغلاق", "#3A1520", "#FDA4AF") {
+        val closeBtn = createActionChip("✕ إغلاق", "#3B1D36", "#FDA4AF") {
             removeOverlay()
             stopSelf()
         }

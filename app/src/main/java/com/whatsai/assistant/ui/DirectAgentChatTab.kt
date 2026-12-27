@@ -166,17 +166,20 @@ fun DirectAgentChatTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .background(com.whatsai.assistant.ui.theme.LavenderSheetTop)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Agent & Live Model Picker Header
+        // Soft Neumorphic Agent & Live Model Picker Header
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.2.dp, androidx.compose.ui.graphics.Color.White, RoundedCornerShape(24.dp))
         ) {
             Column(
-                modifier = Modifier.padding(12.dp),
+                modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
@@ -185,8 +188,8 @@ fun DirectAgentChatTab(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "💬 دردشة مباشرة عبر اشتراكك أو وكلائك",
-                        fontWeight = FontWeight.Bold,
+                        text = "💬 الدردشة المباشرة مع الوكلاء",
+                        fontWeight = FontWeight.ExtraBold,
                         fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.primary
                     )

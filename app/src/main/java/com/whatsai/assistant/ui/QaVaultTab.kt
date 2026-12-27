@@ -5,7 +5,11 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,26 +21,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -44,6 +49,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -54,10 +61,33 @@ import androidx.compose.ui.unit.sp
 import com.whatsai.assistant.data.AiAgentProfile
 import com.whatsai.assistant.data.QaVaultDatabase
 import com.whatsai.assistant.data.SavedQaItem
+import com.whatsai.assistant.ui.components.NeumorphicSoftCard
+import com.whatsai.assistant.ui.components.SCurveTopSheetShape
+import com.whatsai.assistant.ui.theme.BrandEmerald
+import com.whatsai.assistant.ui.theme.BrandRose
+import com.whatsai.assistant.ui.theme.InkPrimary
+import com.whatsai.assistant.ui.theme.InkSecondary
+import com.whatsai.assistant.ui.theme.LavenderHighlight
+import com.whatsai.assistant.ui.theme.LavenderSheetTop
+import com.whatsai.assistant.ui.theme.LavenderSurface
+import com.whatsai.assistant.ui.theme.NavyDeep
+import com.whatsai.assistant.ui.theme.NavyTop
+import com.whatsai.assistant.ui.theme.PeriwinkleBright
+import com.whatsai.assistant.ui.theme.PeriwinkleGlow
+import com.whatsai.assistant.ui.theme.TextMutedOnNavy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 
+/**
+ * Q&A Vault Tab redesigned to match the RIGHT SCREEN of the uploaded UI mockup:
+ * - Soft Lavender-Ice Neumorphic Upper Sheet with "Recents" header, backup pills, search, and soft Q&A cards.
+ * - Curved Dark Midnight Indigo Bottom Wave Zone with vertical capsule date pills (`15 AUG`, `14`, `13`, `12`, `11`)
+ *   to filter saved questions by recent days or view All!
+ */
 @Composable
 fun QaVaultTab(
     agents: List<AiAgentProfile>,
@@ -70,8 +100,23 @@ fun QaVaultTab(
 
     var searchQuery by remember { mutableStateOf("") }
     var filterAgentId by remember { mutableStateOf("ALL") }
+    // -1 = All Days, 0 = Today, 1 = Yesterday, 2..4 = Previous days
+    var selectedDayOffset by remember { mutableIntStateOf(-1) }
 
-    // Cross-Device Export Launcher (Google Drive / Local Storage / Transfer to any phone)
+    val recentDatePills = remember {
+        val dayFmt = SimpleDateFormat("dd", Locale.US)
+        val monthFmt = SimpleDateFormat("MMM", Locale.US)
+        val keyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        (0..4).map { offset ->
+            val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -offset) }
+            Triple(
+                offset,
+                dayFmt.format(cal.time) to monthFmt.format(cal.time).uppercase(Locale.US),
+                keyFmt.format(cal.time)
+            )
+        }
+    }
+
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -88,7 +133,6 @@ fun QaVaultTab(
         }
     }
 
-    // Cross-Device Import Launcher (Restore onto any new phone)
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -107,67 +151,82 @@ fun QaVaultTab(
         }
     }
 
-    val filtered = remember(allItems, searchQuery, filterAgentId) {
+    val keyFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.US) }
+    val selectedDateKey = recentDatePills.firstOrNull { it.first == selectedDayOffset }?.third
+
+    val filtered = remember(allItems, searchQuery, filterAgentId, selectedDateKey) {
         allItems.filter { item ->
             val matchesAgent = filterAgentId == "ALL" || item.agentId == filterAgentId
             val matchesSearch = searchQuery.isBlank() ||
                 item.questionText.contains(searchQuery, ignoreCase = true) ||
                 item.correctAnswer.contains(searchQuery, ignoreCase = true) ||
                 item.imageSource.contains(searchQuery, ignoreCase = true)
-            matchesAgent && matchesSearch
+            val matchesDay = selectedDateKey == null ||
+                keyFmt.format(item.createdAtEpochMs) == selectedDateKey
+            matchesAgent && matchesSearch && matchesDay
         }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .background(LavenderSheetTop)
     ) {
-        // Cloud Backup & Cross-Device Portability Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth()
+        // =====================================================================
+        // 1. SOFT LAVENDER-ICE UPPER ZONE ("Recents" + Backup + Search + Cards)
+        // =====================================================================
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            // "Recents" Header Row matching the Right Screen of the uploaded UI!
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = "☁️ بنك الأسئلة والإجابات الدائم (${allItems.size} محفوظ)",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "محمي تلقائياً مع النسخ الاحتياطي لحساب أندرويد، ويمكنك تصديره لـ Google Drive أو مشاركته واستيراده في أي جهاز جديد بضغطة زر.",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.AccessTime,
+                        contentDescription = null,
+                        tint = InkSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "أحدث الأسئلة المحفوظة (${filtered.size})",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp,
+                        color = InkPrimary
+                    )
+                }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Button(
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
                         onClick = { exportLauncher.launch("whatsai_questions_backup.json") },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.size(32.dp)
                     ) {
-                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("تصدير / نقل", fontSize = 12.sp)
+                        Icon(
+                            Icons.Default.CloudUpload,
+                            contentDescription = "تصدير",
+                            tint = PeriwinkleGlow,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
-
-                    OutlinedButton(
+                    IconButton(
                         onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.size(32.dp)
                     ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("استيراد لجهاز جديد", fontSize = 12.sp)
+                        Icon(
+                            Icons.Default.CloudDownload,
+                            contentDescription = "استيراد",
+                            tint = InkSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
-
                     IconButton(
                         onClick = {
                             scope.launch {
@@ -179,74 +238,199 @@ fun QaVaultTab(
                                 }
                                 context.startActivity(Intent.createChooser(shareIntent, "مشاركة سجل الأسئلة والإجابات"))
                             }
-                        }
+                        },
+                        modifier = Modifier.size(32.dp)
                     ) {
-                        Icon(Icons.Default.Share, contentDescription = "مشاركة", tint = MaterialTheme.colorScheme.primary)
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = "مشاركة",
+                            tint = InkSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("ابحث في الأسئلة أو الإجابات أو المصدر...", fontSize = 12.5.sp) },
+                singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+            ) {
+                FilterChip(
+                    selected = filterAgentId == "ALL",
+                    onClick = { filterAgentId = "ALL" },
+                    label = { Text("الكل (${allItems.size})", fontSize = 11.sp) }
+                )
+                agents.forEach { agent ->
+                    val count = allItems.count { it.agentId == agent.id }
+                    FilterChip(
+                        selected = filterAgentId == agent.id,
+                        onClick = { filterAgentId = agent.id },
+                        label = { Text("${agent.name.substringBefore(" (")} ($count)", fontSize = 11.sp) }
+                    )
+                }
+            }
+
+            if (filtered.isEmpty()) {
+                NeumorphicSoftCard {
+                    Text(
+                        text = "لا توجد أسئلة مطابقة لهذا الفلتر بعد. بمجرد تصوير أي سؤال بالكاميرا أو استلامه في واتساب أثناء تشغيل المساعد، سيُحفظ هنا (السؤال + الإجابة الصحيحة) تلقائياً.",
+                        fontSize = 13.sp,
+                        color = InkSecondary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { exportLauncher.launch("whatsai_questions_backup.json") },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("تصدير نسخة", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("استيراد نسخة", fontSize = 12.sp)
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(filtered, key = { it.id }) { qa ->
+                        QaRecordCard(
+                            item = qa,
+                            onCopy = {
+                                val formatted = "❓ السؤال:\n${qa.questionText}\n\n✅ الإجابة الصحيحة:\n${qa.correctAnswer}"
+                                clipboard.setText(AnnotatedString(formatted))
+                                Toast.makeText(context, "تم نسخ السؤال والإجابة الصحيحة", Toast.LENGTH_SHORT).show()
+                            },
+                            onDelete = {
+                                scope.launch { vaultDb.deleteQa(qa.id) }
+                            }
+                        )
                     }
                 }
             }
         }
 
-        // Search & Filter per Agent list
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            label = { Text("ابحث في الأسئلة أو الإجابات أو المصدر (كاميرا / واتساب)...") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            FilterChip(
-                selected = filterAgentId == "ALL",
-                onClick = { filterAgentId = "ALL" },
-                label = { Text("الكل (${allItems.size})", fontSize = 11.sp) }
-            )
-            agents.forEach { agent ->
-                val count = allItems.count { it.agentId == agent.id }
-                FilterChip(
-                    selected = filterAgentId == agent.id,
-                    onClick = { filterAgentId = agent.id },
-                    label = { Text("${agent.name} ($count)", fontSize = 11.sp) }
+        // =====================================================================
+        // 2. CURVED MIDNIGHT INDIGO BOTTOM WAVE + VERTICAL CAPSULE DATE PILLS
+        // (Exact match to the bottom dark wave `15 AUG | 14 | 13 | 12 | 11`!)
+        // =====================================================================
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(SCurveTopSheetShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(NavyTop, NavyDeep, Color(0xFF0E1128))
+                    )
                 )
-            }
-        }
-
-        if (filtered.isEmpty()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp),
+                .padding(top = 34.dp, bottom = 12.dp, start = 18.dp, end = 18.dp)
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.Bottom,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = "لا توجد أسئلة محفوظة في هذا القسم بعد. بمجرد تصوير أي سؤال بالكاميرا أو استلامه/نسخه من واتساب أثناء تشغيل المساعد، سيُحفظ هنا (السؤال + الإجابة الصحيحة) للأبد.",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(18.dp)
+                // "All" Capsule Pill
+                DateCapsulePill(
+                    dayText = "الكل",
+                    monthText = "${allItems.size}",
+                    isSelected = selectedDayOffset == -1,
+                    onClick = { selectedDayOffset = -1 }
                 )
-            }
-        } else {
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(filtered, key = { it.id }) { qa ->
-                    QaRecordCard(
-                        item = qa,
-                        onCopy = {
-                            val formatted = "❓ السؤال:\n${qa.questionText}\n\n✅ الإجابة الصحيحة:\n${qa.correctAnswer}"
-                            clipboard.setText(AnnotatedString(formatted))
-                            Toast.makeText(context, "تم نسخ السؤال والإجابة الصحيحة", Toast.LENGTH_SHORT).show()
-                        },
-                        onDelete = {
-                            scope.launch { vaultDb.deleteQa(qa.id) }
+
+                recentDatePills.forEach { (offset, dayAndMonth, _) ->
+                    DateCapsulePill(
+                        dayText = dayAndMonth.first,
+                        monthText = dayAndMonth.second,
+                        isSelected = selectedDayOffset == offset,
+                        onClick = {
+                            selectedDayOffset = if (selectedDayOffset == offset) -1 else offset
                         }
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DateCapsulePill(
+    dayText: String,
+    monthText: String,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Bottom,
+        modifier = Modifier
+            .width(46.dp)
+            .height(if (isSelected) 78.dp else 64.dp)
+            .shadow(
+                elevation = if (isSelected) 12.dp else 4.dp,
+                shape = RoundedCornerShape(23.dp),
+                ambientColor = if (isSelected) PeriwinkleGlow else Color.Black,
+                spotColor = if (isSelected) PeriwinkleBright else Color.Black
+            )
+            .clip(RoundedCornerShape(23.dp))
+            .background(
+                if (isSelected) {
+                    Brush.verticalGradient(
+                        listOf(Color(0xFF838FFF), Color(0xFF5562E8))
+                    )
+                } else {
+                    Brush.verticalGradient(
+                        listOf(Color(0xFF283061), Color(0xFF1A2046))
+                    )
+                }
+            )
+            .border(
+                width = 1.dp,
+                color = if (isSelected) Color.White.copy(alpha = 0.65f)
+                else PeriwinkleGlow.copy(alpha = 0.22f),
+                shape = RoundedCornerShape(23.dp)
+            )
+            .clickable { onClick() }
+            .padding(vertical = 10.dp)
+    ) {
+        Text(
+            text = dayText,
+            color = Color.White,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.ExtraBold
+        )
+        if (isSelected) {
+            Text(
+                text = monthText,
+                color = Color.White.copy(alpha = 0.88f),
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold
+            )
+        } else {
+            Spacer(modifier = Modifier.height(2.dp))
+            Icon(
+                imageVector = Icons.Default.GridView,
+                contentDescription = null,
+                tint = TextMutedOnNavy.copy(alpha = 0.5f),
+                modifier = Modifier.size(10.dp)
+            )
         }
     }
 }
@@ -257,88 +441,89 @@ private fun QaRecordCard(
     onCopy: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+    NeumorphicSoftCard(cornerRadius = 22.dp) {
+        Row(
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "🤖 ${item.agentName} (${item.modelName}) • 📸 ${item.imageSource}",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "${item.timestampLabel} • ${item.tokensUsed} توكن",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                Row {
-                    IconButton(onClick = onCopy, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "نسخ", modifier = Modifier.size(17.dp))
-                    }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.Delete, contentDescription = "حذف", tint = Color(0xFFFF8A80), modifier = Modifier.size(17.dp))
-                    }
-                }
-            }
-
-            // Question Box
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                    .padding(10.dp)
-            ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "❓ السؤال المستخرج:",
+                    text = "🤖 ${item.agentName} (${item.modelName}) • 📸 ${item.imageSource}",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = PeriwinkleGlow
                 )
-                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = item.questionText,
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurface
+                    text = "${item.timestampLabel} • ${item.tokensUsed} توكن",
+                    fontSize = 11.sp,
+                    color = InkSecondary
                 )
             }
 
-            // Correct Answer Box
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f))
-                    .padding(10.dp)
-            ) {
-                Text(
-                    text = "✅ الإجابة الصحيحة:",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = item.correctAnswer,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+            Row {
+                IconButton(onClick = onCopy, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Default.ContentCopy,
+                        contentDescription = "نسخ",
+                        tint = PeriwinkleGlow,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "حذف",
+                        tint = BrandRose,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
             }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(LavenderSurface.copy(alpha = 0.75f))
+                .border(1.dp, LavenderHighlight, RoundedCornerShape(14.dp))
+                .padding(10.dp)
+        ) {
+            Text(
+                text = "❓ السؤال المستخرج:",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = InkSecondary
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = item.questionText,
+                fontSize = 13.5.sp,
+                color = InkPrimary
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(BrandEmerald.copy(alpha = 0.12f))
+                .border(1.dp, BrandEmerald.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                .padding(10.dp)
+        ) {
+            Text(
+                text = "✅ الإجابة الصحيحة:",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = BrandEmerald
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = item.correctAnswer,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = InkPrimary
+            )
         }
     }
 }
