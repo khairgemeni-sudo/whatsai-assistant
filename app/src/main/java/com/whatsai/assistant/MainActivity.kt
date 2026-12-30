@@ -827,8 +827,8 @@ private fun SmartImageVsTextStrategyCard(
                 Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = PeriwinkleGlow)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "وضع إرسال الصور أم استخراج النص",
-                    fontWeight = FontWeight.Bold,
+                    text = "طريقة قراءة وإرسال الصور للنماذج",
+                    fontWeight = FontWeight.ExtraBold,
                     fontSize = 15.sp,
                     color = InkPrimary
                 )
@@ -847,26 +847,74 @@ private fun SmartImageVsTextStrategyCard(
             )
         }
 
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+        // Two primary prominent cards: Copy Text from Image vs Send Image Directly!
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            FilterChip(
-                selected = currentStrategy == ImageSendStrategy.AUTO_SMART,
-                onClick = { onSelectStrategy(ImageSendStrategy.AUTO_SMART) },
-                label = { Text("⚡ تلقائي ذكي (صورة مع السريع / نص مع الضعيف)", fontSize = 11.sp) }
-            )
-            FilterChip(
-                selected = currentStrategy == ImageSendStrategy.EXTRACT_TEXT_ONLY,
-                onClick = { onSelectStrategy(ImageSendStrategy.EXTRACT_TEXT_ONLY) },
-                label = { Text("📝 استخراج النص دائماً (فائق السرعة)", fontSize = 11.sp) }
-            )
-            FilterChip(
-                selected = currentStrategy == ImageSendStrategy.DIRECT_IMAGE,
-                onClick = { onSelectStrategy(ImageSendStrategy.DIRECT_IMAGE) },
-                label = { Text("🖼 إرسال الصورة مباشرة", fontSize = 11.sp) }
-            )
+            val isTextMode = currentStrategy == ImageSendStrategy.EXTRACT_TEXT_ONLY
+            val isImageMode = currentStrategy == ImageSendStrategy.DIRECT_IMAGE
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(if (isTextMode) PeriwinkleGlow.copy(alpha = 0.14f) else LavenderSurface.copy(alpha = 0.75f))
+                    .border(
+                        width = if (isTextMode) 1.8.dp else 1.dp,
+                        color = if (isTextMode) PeriwinkleGlow else LavenderHighlight,
+                        shape = RoundedCornerShape(18.dp)
+                    )
+                    .clickable { onSelectStrategy(ImageSendStrategy.EXTRACT_TEXT_ONLY) }
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "📝 نسخ النص من الصورة",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 13.sp,
+                    color = if (isTextMode) PeriwinkleGlow else InkPrimary
+                )
+                Text(
+                    text = "ينسخ النص العربي/الإنجليزي ويرسله فوراً بأقصى سرعة",
+                    fontSize = 11.sp,
+                    color = InkSecondary
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(if (isImageMode) PeriwinkleGlow.copy(alpha = 0.14f) else LavenderSurface.copy(alpha = 0.75f))
+                    .border(
+                        width = if (isImageMode) 1.8.dp else 1.dp,
+                        color = if (isImageMode) PeriwinkleGlow else LavenderHighlight,
+                        shape = RoundedCornerShape(18.dp)
+                    )
+                    .clickable { onSelectStrategy(ImageSendStrategy.DIRECT_IMAGE) }
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "🖼 إرسال الصورة مباشرة",
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 13.sp,
+                    color = if (isImageMode) PeriwinkleGlow else InkPrimary
+                )
+                Text(
+                    text = "يرسل الصورة كاملة للذكاء الاصطناعي (للرسوم والجداول)",
+                    fontSize = 11.sp,
+                    color = InkSecondary
+                )
+            }
         }
+
+        FilterChip(
+            selected = currentStrategy == ImageSendStrategy.AUTO_SMART,
+            onClick = { onSelectStrategy(ImageSendStrategy.AUTO_SMART) },
+            label = { Text("⚡ الوضع التلقائي الذكي (صورة مع النت السريع / نسخ النص مع الضعيف أو انتهاء الحد)", fontSize = 11.sp) }
+        )
 
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Default.Forum, contentDescription = null, tint = PeriwinkleGlow, modifier = Modifier.size(18.dp))

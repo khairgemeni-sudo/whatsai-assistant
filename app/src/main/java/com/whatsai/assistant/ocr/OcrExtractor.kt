@@ -36,20 +36,30 @@ class OcrExtractor {
             extractWithSafeTesseract(context.applicationContext, optimizedBitmap)
         }.getOrDefault("")
 
-        if (tesseractText.isNotBlank() && hasMeaningfulArabicOrWords(tesseractText)) {
-            return@withContext cleanOcrArtifacts(tesseractText)
-        }
-
-        // 2. Fast Google ML Kit Fallback / Supplement
+        // 2. Fast Google ML Kit (great for sharp English options A/B/C/D, equations, and numbers)
         val mlKitText = runCatching {
             val image = InputImage.fromBitmap(optimizedBitmap, 0)
             mlKitRecognizer.process(image).await().text.trim()
         }.getOrDefault("")
 
-        val best = if (tesseractText.length >= mlKitText.length && tesseractText.isNotBlank()) {
-            tesseractText
-        } else {
-            listOf(tesseractText, mlKitText).filter { it.isNotBlank() }.joinToString("\n")
+        val best = when {
+            tesseractText.isNotBlank() && hasMeaningfulArabicOrWords(tesseractText) -> {
+                // If ML Kit found substantial English lines missing from Tesseract, append cleanly
+                val extraLatin = mlKitText.lines()
+                    .map { it.trim() }
+                    .filter { line ->
+                        line.length >= 6 &&
+                            line.any { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } &&
+                            !tesseractText.contains(line.take(12), ignoreCase = true)
+                    }
+                if (extraLatin.isNotEmpty() && tesseractText.length < 2200) {
+                    "$tesseractText\n${extraLatin.joinToString("\n")}"
+                } else {
+                    tesseractText
+                }
+            }
+            mlKitText.length > tesseractText.length -> mlKitText
+            else -> listOf(tesseractText, mlKitText).filter { it.isNotBlank() }.joinToString("\n")
         }
         cleanOcrArtifacts(best)
     }
@@ -79,7 +89,7 @@ class OcrExtractor {
     }
 
     private fun scaleForFastOcr(src: Bitmap): Bitmap {
-        val maxDim = 960
+        val maxDim = 1440
         if (src.width <= maxDim && src.height <= maxDim) return src
         val ratio = minOf(maxDim.toFloat() / src.width, maxDim.toFloat() / src.height)
         return Bitmap.createScaledBitmap(

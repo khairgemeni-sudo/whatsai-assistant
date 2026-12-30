@@ -727,42 +727,37 @@ object DirectSubscriptionWebEngine {
                                     WhatsAIWebDriver.onProgress('3/4 استنتاج الحل مباشرة من خادم Gemini Pro...');
                                     const blParam = findGeminiParam('cfb2h') || 'boq_assistant-bard-web-server_20261215.05_p0';
                                     const fSid = findGeminiParam('FdrFJe');
-                                    const reqId = Math.floor(100000 + Math.random() * 800000);
 
                                     const promptNode = uploadedFileUrl
                                         ? [promptText, 0, null, [[[uploadedFileUrl, 1], "question.jpg"]]]
                                         : [promptText, 0, null, [], null, null, 0];
 
-                                    // Maintain conversation context if SAME_CONVERSATION, or empty ["","",""] for NEW_CONVERSATION
-                                    const convState = (!startNewChat && Array.isArray(window.__whatsAiGeminiConvIds))
-                                        ? window.__whatsAiGeminiConvIds
-                                        : ["", "", ""];
+                                    const runGeminiRpc = async (convIds) => {
+                                        const reqId = Math.floor(100000 + Math.random() * 800000);
+                                        const innerReq = JSON.stringify([
+                                            promptNode,
+                                            ["ar"],
+                                            convIds,
+                                            null, null, null, [1], 0, [], []
+                                        ]);
+                                        const form = new URLSearchParams();
+                                        form.set('f.req', JSON.stringify([null, innerReq]));
+                                        form.set('at', atToken);
 
-                                    const innerReq = JSON.stringify([
-                                        promptNode,
-                                        ["ar"],
-                                        convState,
-                                        null, null, null, [1], 0, [], []
-                                    ]);
-                                    const form = new URLSearchParams();
-                                    form.set('f.req', JSON.stringify([null, innerReq]));
-                                    form.set('at', atToken);
+                                        const rpcUrl = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl='
+                                            + encodeURIComponent(blParam)
+                                            + (fSid ? ('&f.sid=' + encodeURIComponent(fSid)) : '')
+                                            + '&hl=ar&_reqid=' + reqId + '&rt=c';
 
-                                    const rpcUrl = '/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl='
-                                        + encodeURIComponent(blParam)
-                                        + (fSid ? ('&f.sid=' + encodeURIComponent(fSid)) : '')
-                                        + '&hl=ar&_reqid=' + reqId + '&rt=c';
-
-                                    const rpcResp = await fetch(rpcUrl, {
-                                        method: 'POST',
-                                        credentials: 'include',
-                                        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                                        body: form.toString()
-                                    });
-
-                                    if (rpcResp.ok) {
+                                        const rpcResp = await fetch(rpcUrl, {
+                                            method: 'POST',
+                                            credentials: 'include',
+                                            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                                            body: form.toString()
+                                        });
+                                        if (!rpcResp.ok) return '';
                                         const rpcText = await rpcResp.text();
-                                        let bestAnswer = '';
+                                        let ans = '';
                                         for (const ln of rpcText.split('\n')) {
                                             const tr = ln.trim();
                                             if (!tr.startsWith('[[')) continue;
@@ -780,16 +775,28 @@ object DirectSubscriptionWebEngine {
                                                         }
                                                         if (parsed && Array.isArray(parsed[4]) && parsed[4][0] && Array.isArray(parsed[4][0][1])) {
                                                             const cand = parsed[4][0][1][0];
-                                                            if (typeof cand === 'string' && cand.trim()) bestAnswer = cand.trim();
+                                                            if (typeof cand === 'string' && cand.trim()) ans = cand.trim();
                                                         }
                                                     }
                                                 }
                                             } catch (_) {}
                                         }
-                                        if (bestAnswer) {
-                                            WhatsAIWebDriver.onAnswerReady(bestAnswer);
-                                            return;
-                                        }
+                                        return ans;
+                                    };
+
+                                    const initialConv = (!startNewChat && Array.isArray(window.__whatsAiGeminiConvIds) && window.__whatsAiGeminiConvIds[0])
+                                        ? window.__whatsAiGeminiConvIds
+                                        : ["", "", ""];
+
+                                    let bestAnswer = await runGeminiRpc(initialConv);
+                                    if (!bestAnswer && initialConv[0]) {
+                                        // Stale conversation state on 2nd+ question -> auto-retry cleanly with fresh thread!
+                                        window.__whatsAiGeminiConvIds = ["", "", ""];
+                                        bestAnswer = await runGeminiRpc(["", "", ""]);
+                                    }
+                                    if (bestAnswer) {
+                                        WhatsAIWebDriver.onAnswerReady(bestAnswer);
+                                        return;
                                     }
                                 }
                             } catch (_) {
@@ -841,32 +848,31 @@ object DirectSubscriptionWebEngine {
                                             return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
                                         }));
 
-                                    const useExistingConv = !startNewChat && window.__whatsAiChatGptConvId && window.__whatsAiChatGptParentId;
-                                    const convPayload = {
-                                        action: 'next',
-                                        messages: [{
-                                            id: uid(),
-                                            author: { role: 'user' },
-                                            content: { content_type: 'text', parts: [promptText] }
-                                        }],
-                                        parent_message_id: useExistingConv ? window.__whatsAiChatGptParentId : uid(),
-                                        model: 'auto',
-                                        timezone_offset_min: new Date().getTimezoneOffset(),
-                                        conversation_mode: { kind: 'primary_assistant' },
-                                        websocket_request_id: uid()
-                                    };
-                                    if (useExistingConv) {
-                                        convPayload.conversation_id = window.__whatsAiChatGptConvId;
-                                    }
+                                    const runChatGptPost = async (useExisting) => {
+                                        const convPayload = {
+                                            action: 'next',
+                                            messages: [{
+                                                id: uid(),
+                                                author: { role: 'user' },
+                                                content: { content_type: 'text', parts: [promptText] }
+                                            }],
+                                            parent_message_id: useExisting ? window.__whatsAiChatGptParentId : uid(),
+                                            model: 'auto',
+                                            timezone_offset_min: new Date().getTimezoneOffset(),
+                                            conversation_mode: { kind: 'primary_assistant' },
+                                            websocket_request_id: uid()
+                                        };
+                                        if (useExisting) {
+                                            convPayload.conversation_id = window.__whatsAiChatGptConvId;
+                                        }
 
-                                    const convResp = await fetch('/backend-api/conversation', {
-                                        method: 'POST',
-                                        credentials: 'include',
-                                        headers: reqHeaders,
-                                        body: JSON.stringify(convPayload)
-                                    });
-
-                                    if (convResp.ok) {
+                                        const convResp = await fetch('/backend-api/conversation', {
+                                            method: 'POST',
+                                            credentials: 'include',
+                                            headers: reqHeaders,
+                                            body: JSON.stringify(convPayload)
+                                        });
+                                        if (!convResp.ok) return '';
                                         const sseRaw = await convResp.text();
                                         let assembled = '';
                                         for (const line of sseRaw.split('\n')) {
@@ -894,10 +900,19 @@ object DirectSubscriptionWebEngine {
                                                 }
                                             } catch (_) {}
                                         }
-                                        if (assembled.trim().length > 0) {
-                                            WhatsAIWebDriver.onAnswerReady(assembled.trim());
-                                            return;
-                                        }
+                                        return assembled.trim();
+                                    };
+
+                                    const useExistingConv = !startNewChat && Boolean(window.__whatsAiChatGptConvId && window.__whatsAiChatGptParentId);
+                                    let assembled = await runChatGptPost(useExistingConv);
+                                    if (!assembled && useExistingConv) {
+                                        window.__whatsAiChatGptConvId = null;
+                                        window.__whatsAiChatGptParentId = null;
+                                        assembled = await runChatGptPost(false);
+                                    }
+                                    if (assembled.length > 0) {
+                                        WhatsAIWebDriver.onAnswerReady(assembled);
+                                        return;
                                     }
                                 }
                             }

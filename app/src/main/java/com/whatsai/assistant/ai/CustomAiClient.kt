@@ -27,10 +27,16 @@ data class DiscoveredAccountInfo(
     val suggestedDailyTokenLimit: Long? = null
 )
 
+data class QaPair(
+    val question: String,
+    val correctAnswer: String
+)
+
 data class StructuredImageQaResult(
     val isQuestionFound: Boolean,
     val extractedQuestion: String,
     val correctAnswer: String,
+    val qaPairs: List<QaPair> = emptyList(),
     val tokensUsed: Int,
     val sentAsImage: Boolean = true,
     val imageRejectedByModel: Boolean = false,
@@ -296,14 +302,15 @@ class CustomAiClient {
             fun buildInstruction(isTextOnly: Boolean, textForPrompt: String): String = buildString {
                 appendLine(systemPrompt)
                 if (isTextOnly) {
-                    appendLine("نص السؤال المستخرج:")
+                    appendLine("النص المستخرج من الصورة:")
                     appendLine(textForPrompt.ifBlank { "(نص غير واضح)" })
                 } else if (textForPrompt.isNotBlank()) {
                     appendLine("نص مساعد: $textForPrompt")
                 }
-                appendLine("أجب باختصار شديد وسرعة في سطر JSON واحد فقط بدون شرح طويل:")
-                appendLine("""{"has_question":true,"question":"السؤال باختصار","correct_answer":"الإجابة الصحيحة مباشرة"}""")
-                append("""أو إذا لم يوجد سؤال: {"has_question":false,"question":"","correct_answer":""}""")
+                appendLine("مهم جداً: اقرأ جميع الأسئلة الموجودة (إن كان هناك سؤال واحد أو عدة أسئلة: الأول، الثاني، الثالث...) وأجب على كل سؤال بدقة واختصار بدون ترك أي سؤال!")
+                appendLine("أرجع JSON فقط بهذا الشكل:")
+                appendLine("""{"has_question":true,"questions":[{"question":"نص السؤال 1","correct_answer":"الإجابة الصحيحة 1"},{"question":"نص السؤال 2","correct_answer":"الإجابة الصحيحة 2"}]}""")
+                append("""وإذا لم يوجد أي سؤال أرجع: {"has_question":false,"questions":[]}""")
             }
 
             var actuallySentAsImage = sendImageDirectly
@@ -480,7 +487,7 @@ class CustomAiClient {
                 "generationConfig",
                 JSONObject()
                     .put("temperature", 0.15)
-                    .put("maxOutputTokens", 900)
+                    .put("maxOutputTokens", 1800)
             )
 
         val reqBuilder = Request.Builder()
@@ -711,10 +718,10 @@ class CustomAiClient {
             .trim()
 
         // Auto-repair missing opening `{"` or `{` when SSE stream drops the very first token!
-        if (!cleaned.contains('{') && cleaned.contains("has_question") && cleaned.contains("correct_answer")) {
+        if (!cleaned.contains('{') && cleaned.contains("has_question") && (cleaned.contains("questions") || cleaned.contains("correct_answer"))) {
             cleaned = if (cleaned.startsWith("\"")) "{$cleaned" else "{\"$cleaned"
         }
-        if (cleaned.contains('{') && !cleaned.endsWith("}") && cleaned.contains("correct_answer")) {
+        if (cleaned.contains('{') && !cleaned.endsWith("}") && (cleaned.contains("questions") || cleaned.contains("correct_answer"))) {
             val lastQuote = cleaned.lastIndexOf('"')
             if (lastQuote > 0) cleaned = "$cleaned}"
         }
@@ -726,43 +733,93 @@ class CustomAiClient {
             runCatching {
                 val obj = JSONObject(jsonCandidate)
                 val hasQ = obj.optBoolean("has_question", true)
-                val q = obj.optString("question", "").trim()
-                val ans = obj.optString("correct_answer", "").trim()
-                if (!hasQ && ans.isBlank()) {
+                val qArray = obj.optJSONArray("questions")
+                val parsedPairs = mutableListOf<QaPair>()
+
+                if (qArray != null) {
+                    for (i in 0 until qArray.length()) {
+                        val item = qArray.optJSONObject(i) ?: continue
+                        val q = item.optString("question", "").trim()
+                        val ans = item.optString("correct_answer", "").trim()
+                        if (ans.isNotBlank() || q.isNotBlank()) {
+                            parsedPairs.add(
+                                QaPair(
+                                    question = q.ifBlank { "سؤال ${i + 1}" },
+                                    correctAnswer = ans.ifBlank { q }
+                                )
+                            )
+                        }
+                    }
+                }
+
+                if (parsedPairs.isEmpty()) {
+                    val singleQ = obj.optString("question", "").trim()
+                    val singleAns = obj.optString("correct_answer", "").trim()
+                    if (singleAns.isNotBlank()) {
+                        parsedPairs.add(
+                            QaPair(
+                                question = singleQ.ifBlank { ocrFallback.ifBlank { "سؤال مستخرج من الصورة" } },
+                                correctAnswer = singleAns
+                            )
+                        )
+                    }
+                }
+
+                if (!hasQ && parsedPairs.isEmpty()) {
                     return StructuredImageQaResult(
                         isQuestionFound = false,
                         extractedQuestion = "",
                         correctAnswer = "",
+                        qaPairs = emptyList(),
                         tokensUsed = tokensUsed,
                         sentAsImage = sentAsImage,
                         imageRejectedByModel = imageRejectedByModel,
                         modeNotice = modeNotice
                     )
                 }
-                return StructuredImageQaResult(
-                    isQuestionFound = true,
-                    extractedQuestion = q.ifBlank { ocrFallback.ifBlank { "سؤال مستخرج من الصورة" } },
-                    correctAnswer = ans.ifBlank { cleaned },
-                    tokensUsed = tokensUsed,
-                    sentAsImage = sentAsImage,
-                    imageRejectedByModel = imageRejectedByModel,
-                    modeNotice = modeNotice
-                )
+
+                if (parsedPairs.isNotEmpty()) {
+                    val combinedQ = if (parsedPairs.size == 1) {
+                        parsedPairs.first().question
+                    } else {
+                        parsedPairs.mapIndexed { i, p -> "${i + 1}. ${p.question}" }.joinToString("\n")
+                    }
+                    val combinedA = if (parsedPairs.size == 1) {
+                        parsedPairs.first().correctAnswer
+                    } else {
+                        parsedPairs.mapIndexed { i, p -> "${i + 1}. ${p.correctAnswer}" }.joinToString("\n")
+                    }
+                    return StructuredImageQaResult(
+                        isQuestionFound = true,
+                        extractedQuestion = combinedQ,
+                        correctAnswer = combinedA,
+                        qaPairs = parsedPairs,
+                        tokensUsed = tokensUsed,
+                        sentAsImage = sentAsImage,
+                        imageRejectedByModel = imageRejectedByModel,
+                        modeNotice = modeNotice
+                    )
+                }
             }
         }
 
-        // Regex fallback for unescaped quotes inside `"question":"..."` / `"correct_answer":"..."`
-        val qRegex = Regex(""""?question"?\s*:\s*"(.*?)"\s*,\s*"?correct_answer"?""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-        val ansRegex = Regex(""""?correct_answer"?\s*:\s*"(.*?)"\s*\}?\s*$""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        // Regex fallback for multiple `"question":"..." ... "correct_answer":"..."` pairs
+        val pairRegex = Regex(
+            """"?question"?\s*:\s*"(.*?)"\s*,\s*"?correct_answer"?\s*:\s*"(.*?)"""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        val regexPairs = pairRegex.findAll(cleaned).mapNotNull { m ->
+            val q = m.groupValues.getOrNull(1)?.replace("\\\"", "\"")?.replace("\\n", "\n")?.trim().orEmpty()
+            val a = m.groupValues.getOrNull(2)?.replace("\\\"", "\"")?.replace("\\n", "\n")?.trim().orEmpty()
+            if (a.isNotBlank()) QaPair(q.ifBlank { ocrFallback.ifBlank { "سؤال مستخرج" } }, a) else null
+        }.toList()
 
-        val regexQ = qRegex.find(cleaned)?.groupValues?.getOrNull(1)?.replace("\\\"", "\"")?.replace("\\n", "\n")?.trim()
-        val regexAns = ansRegex.find(cleaned)?.groupValues?.getOrNull(1)?.replace("\\\"", "\"")?.replace("\\n", "\n")?.trim()
-
-        if (!regexAns.isNullOrBlank()) {
+        if (regexPairs.isNotEmpty()) {
             return StructuredImageQaResult(
                 isQuestionFound = true,
-                extractedQuestion = regexQ?.takeIf { it.isNotBlank() } ?: ocrFallback.ifBlank { "سؤال مستخرج" },
-                correctAnswer = regexAns,
+                extractedQuestion = regexPairs.first().question,
+                correctAnswer = regexPairs.first().correctAnswer,
+                qaPairs = regexPairs,
                 tokensUsed = tokensUsed,
                 sentAsImage = sentAsImage,
                 imageRejectedByModel = imageRejectedByModel,
@@ -770,10 +827,15 @@ class CustomAiClient {
             )
         }
 
+        val fallbackPair = if (cleaned.isNotBlank()) {
+            listOf(QaPair(ocrFallback.ifBlank { "سؤال مصور" }, cleaned))
+        } else emptyList()
+
         return StructuredImageQaResult(
             isQuestionFound = cleaned.isNotBlank(),
             extractedQuestion = ocrFallback.ifBlank { "سؤال مصور" },
             correctAnswer = cleaned,
+            qaPairs = fallbackPair,
             tokensUsed = tokensUsed,
             sentAsImage = sentAsImage,
             imageRejectedByModel = imageRejectedByModel,

@@ -34,6 +34,7 @@ object ImageQuestionPipeline {
     private val aiClient = CustomAiClient()
     private val dedupMutex = Mutex()
     private val recentImageHashes = ArrayDeque<String>()
+    private val activeImageCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     suspend fun processIncomingWhatsAppImage(
         context: Context,
@@ -61,7 +62,7 @@ object ImageQuestionPipeline {
             } else {
                 recentImageHashes.addLast(visualHash)
                 if (sourceKey != null) recentImageHashes.addLast(sourceKey)
-                while (recentImageHashes.size > 40) {
+                while (recentImageHashes.size > 60) {
                     recentImageHashes.removeFirst()
                 }
                 true
@@ -69,176 +70,194 @@ object ImageQuestionPipeline {
         }
         if (!shouldProcess) return
 
-        val networkTier = NetworkSpeedChecker.detectSpeedTier(context)
-        val startNewChat = settings.conversationThreadMode == ConversationThreadMode.NEW_CONVERSATION
+        val currentBatchCount = activeImageCount.incrementAndGet()
+        try {
+            val networkTier = NetworkSpeedChecker.detectSpeedTier(context)
+            val startNewChat = settings.conversationThreadMode == ConversationThreadMode.NEW_CONVERSATION
 
-        val activeAgent = activeAgents.first().normalizedForToday()
-        val activeShortName = activeAgent.name.substringBefore(" (")
+            val activeAgent = activeAgents.first().normalizedForToday()
+            val activeShortName = activeAgent.name.substringBefore(" (")
 
-        val sendImageDirectly: Boolean = when (settings.imageSendStrategy) {
-            ImageSendStrategy.EXTRACT_TEXT_ONLY -> false
-            ImageSendStrategy.AUTO_SMART -> {
-                when {
-                    activeAgent.hasReachedImageLimit() -> false
-                    networkTier == NetworkSpeedTier.WEAK -> false
-                    else -> true
+            val sendImageDirectly: Boolean = when (settings.imageSendStrategy) {
+                ImageSendStrategy.EXTRACT_TEXT_ONLY -> false
+                ImageSendStrategy.AUTO_SMART -> {
+                    when {
+                        activeAgent.hasReachedImageLimit() -> false
+                        networkTier == NetworkSpeedTier.WEAK -> false
+                        else -> true
+                    }
                 }
+                ImageSendStrategy.DIRECT_IMAGE -> !activeAgent.hasReachedImageLimit()
             }
-            ImageSendStrategy.DIRECT_IMAGE -> !activeAgent.hasReachedImageLimit()
-        }
 
-        AnswerHistoryRepository.setStatus("⚡ جاري الحل السريع عبر: $activeShortName...")
-
-        if ((settings.displayMode == DisplayMode.FLOATING_BUBBLE || settings.displayMode == DisplayMode.BOTH) &&
-            Settings.canDrawOverlays(context)
-        ) {
-            FloatingBubbleService.showLoading(context, "$senderName • $activeShortName")
-        }
-
-        val vaultDb = QaVaultDatabase.getInstance(context)
-        val proactiveAlerts = mutableListOf<String>()
-
-        if (settings.imageSendStrategy == ImageSendStrategy.AUTO_SMART) {
-            if (activeAgent.hasReachedImageLimit()) {
-                proactiveAlerts.add("ℹ️ [$activeShortName]: انتهى حد رفع الصور اليومي — تم الإرسال كنص مستخرج تلقائياً.")
-            } else if (networkTier == NetworkSpeedTier.WEAK) {
-                proactiveAlerts.add("📶 الإنترنت ضعيف حالياً — تم استخراج النص وإرساله مباشرة لسرعة الإجابة.")
+            val statusLabel = if (currentBatchCount > 1) {
+                "⚡ جاري قراءة وحل ($currentBatchCount) صور معاً عبر: $activeShortName..."
+            } else {
+                "⚡ جاري الحل السريع عبر: $activeShortName..."
             }
-        } else if (settings.imageSendStrategy == ImageSendStrategy.DIRECT_IMAGE && activeAgent.hasReachedImageLimit()) {
-            proactiveAlerts.add("⚠️ [$activeShortName]: وصل للحد اليومي للصور (${activeAgent.dailyImageLimit}) — تم التحويل لإرسال النص المستخرج.")
-        }
+            AnswerHistoryRepository.setStatus(statusLabel)
 
-        // Only run offline OCR up-front when sending text-only (saves ~300ms when sending direct image on fast Wi-Fi!)
-        val extractedText = if (!sendImageDirectly) {
-            ocrExtractor.extractText(context, bitmap)
-        } else {
-            ""
-        }
+            if ((settings.displayMode == DisplayMode.FLOATING_BUBBLE || settings.displayMode == DisplayMode.BOTH) &&
+                Settings.canDrawOverlays(context)
+            ) {
+                FloatingBubbleService.showLoading(context, "$senderName • $activeShortName")
+            }
 
-        val singleOutcome = aiClient.analyzeImageForQa(
-            context = context,
-            bitmap = bitmap,
-            ocrHintText = extractedText,
-            lazyOcrFallback = { ocrExtractor.extractText(context, bitmap) },
-            imageSourceLabel = senderName,
-            systemPrompt = settings.systemPrompt,
-            agent = activeAgent,
-            sendImageDirectly = sendImageDirectly,
-            startNewConversation = startNewChat
-        )
+            val vaultDb = QaVaultDatabase.getInstance(context)
+            val proactiveAlerts = mutableListOf<String>()
 
-        val agentOutcomes = listOf(activeAgent to singleOutcome)
-        val agentNames = activeShortName
+            if (settings.imageSendStrategy == ImageSendStrategy.AUTO_SMART) {
+                if (activeAgent.hasReachedImageLimit()) {
+                    proactiveAlerts.add("ℹ️ [$activeShortName]: انتهى حد رفع الصور اليومي — تم نسخ النص وإرساله تلقائياً.")
+                } else if (networkTier == NetworkSpeedTier.WEAK) {
+                    proactiveAlerts.add("📶 الإنترنت ضعيف — تم استخراج النص من الصورة وإرساله مباشرة.")
+                }
+            } else if (settings.imageSendStrategy == ImageSendStrategy.DIRECT_IMAGE && activeAgent.hasReachedImageLimit()) {
+                proactiveAlerts.add("⚠️ [$activeShortName]: وصل للحد اليومي للصور (${activeAgent.dailyImageLimit}) — تم التحويل لنسخ النص.")
+            }
 
-        val formattedBlocks = mutableListOf<String>()
-        var anyQuestionDetected = false
+            // Run offline OCR up-front when user chose "نسخ النص من الصورة" (or fallback)
+            val extractedText = if (!sendImageDirectly) {
+                ocrExtractor.extractText(context, bitmap)
+            } else {
+                ""
+            }
 
-        for ((agent, outcome) in agentOutcomes) {
-            outcome.fold(
-                onSuccess = { qa ->
-                    prefs.recordTokenUsage(agent.id, qa.tokensUsed)
+            val singleOutcome = aiClient.analyzeImageForQa(
+                context = context,
+                bitmap = bitmap,
+                ocrHintText = extractedText,
+                lazyOcrFallback = { ocrExtractor.extractText(context, bitmap) },
+                imageSourceLabel = senderName,
+                systemPrompt = settings.systemPrompt,
+                agent = activeAgent,
+                sendImageDirectly = sendImageDirectly,
+                startNewConversation = startNewChat
+            )
 
-                    val shortName = agent.name.substringBefore(" (")
+            val agentOutcomes = listOf(activeAgent to singleOutcome)
+            val agentNames = activeShortName
 
-                    if (qa.imageRejectedByModel) {
-                        prefs.markAgentImageUploadBlocked(agent.id, true)
-                        AnswerNotificationHelper.showQuotaAlertNotification(
-                            context = context,
-                            title = "⚠️ توقف استقبال الصور في $shortName",
-                            message = "توقف ($shortName) عن استقبال الصور أو وصل للحد اليومي للموقع. تم التحويل تلقائياً لاستخراج النص وإرساله دون انقطاع!"
-                        )
-                    } else if (qa.sentAsImage) {
-                        val updatedAgent = prefs.recordImageSent(agent.id)
-                        if (updatedAgent != null) {
-                            val rem = updatedAgent.remainingImagesToday()
-                            if (rem == 0) {
-                                AnswerNotificationHelper.showQuotaAlertNotification(
-                                    context = context,
-                                    title = "🔔 اكتمل الحد اليومي لصور $shortName",
-                                    message = "وصلت إلى الحد اليومي المحدد لرفع الصور (${updatedAgent.dailyImageLimit} صورة). بدءاً من السؤال القادم سيُرسل النص المستخرج تلقائياً!"
-                                )
-                            } else if (rem in 1..3) {
-                                AnswerNotificationHelper.showQuotaAlertNotification(
-                                    context = context,
-                                    title = "⏳ تنبيه مسبق: اقترب حد الصور في $shortName",
-                                    message = "تبقّى لديك ($rem) صور فقط في السقف اليومي لـ $shortName قبل التحول التلقائي لإرسال النصوص."
-                                )
-                            }
-                        }
-                    }
+            val formattedBlocks = mutableListOf<String>()
+            var anyQuestionDetected = false
 
-                    if (qa.modeNotice.isNotBlank()) {
-                        proactiveAlerts.add(qa.modeNotice)
-                    }
+            for ((agent, outcome) in agentOutcomes) {
+                outcome.fold(
+                    onSuccess = { qa ->
+                        prefs.recordTokenUsage(agent.id, qa.tokensUsed)
 
-                    if (qa.isQuestionFound && qa.correctAnswer.isNotBlank()) {
-                        anyQuestionDetected = true
-                        vaultDb.insertQa(
-                            SavedQaItem(
-                                agentId = agent.id,
-                                agentName = shortName,
-                                modelName = agent.selectedModel,
-                                imageSource = if (qa.sentAsImage) "$senderName (صورة)" else "$senderName (نص OCR)",
-                                questionText = qa.extractedQuestion,
-                                correctAnswer = qa.correctAnswer,
-                                tokensUsed = qa.tokensUsed
+                        val shortName = agent.name.substringBefore(" (")
+
+                        if (qa.imageRejectedByModel) {
+                            prefs.markAgentImageUploadBlocked(agent.id, true)
+                            AnswerNotificationHelper.showQuotaAlertNotification(
+                                context = context,
+                                title = "⚠️ توقف استقبال الصور في $shortName",
+                                message = "توقف ($shortName) عن استقبال الصور أو وصل للحد اليومي للموقع. تم التحويل تلقائياً لنسخ النص وإرساله!"
                             )
-                        )
-
-                        val deliveryTag = if (qa.sentAsImage) "🖼 صورة" else "📝 نص سريع"
-                        val block = buildString {
-                            if (activeAgents.size > 1) {
-                                appendLine("🤖 [$shortName • ${agent.selectedModel} • $deliveryTag]")
+                        } else if (qa.sentAsImage) {
+                            val updatedAgent = prefs.recordImageSent(agent.id)
+                            if (updatedAgent != null) {
+                                val rem = updatedAgent.remainingImagesToday()
+                                if (rem == 0) {
+                                    AnswerNotificationHelper.showQuotaAlertNotification(
+                                        context = context,
+                                        title = "🔔 اكتمل الحد اليومي لصور $shortName",
+                                        message = "وصلت للحد اليومي لرفع الصور (${updatedAgent.dailyImageLimit}). بدءاً من السؤال القادم سيُنسخ النص ويُرسل تلقائياً!"
+                                    )
+                                } else if (rem in 1..3) {
+                                    AnswerNotificationHelper.showQuotaAlertNotification(
+                                        context = context,
+                                        title = "⏳ اقترب حد الصور في $shortName",
+                                        message = "تبقّى لديك ($rem) صور فقط في السقف اليومي لـ $shortName."
+                                    )
+                                }
                             }
-                            appendLine("❓ السؤال: ${qa.extractedQuestion}")
-                            append("✅ الإجابة الصحيحة: ${qa.correctAnswer}")
                         }
-                        formattedBlocks.add(block)
+
+                        if (qa.modeNotice.isNotBlank()) {
+                            proactiveAlerts.add(qa.modeNotice)
+                        }
+
+                        val pairs = qa.qaPairs.ifEmpty {
+                            if (qa.isQuestionFound && qa.correctAnswer.isNotBlank()) {
+                                listOf(com.whatsai.assistant.ai.QaPair(qa.extractedQuestion, qa.correctAnswer))
+                            } else emptyList()
+                        }
+
+                        if (pairs.isNotEmpty()) {
+                            anyQuestionDetected = true
+                            val srcLabel = if (qa.sentAsImage) "$senderName (صورة مباشرة)" else "$senderName (نص منسوخ OCR)"
+                            val perQuestionTokens = (qa.tokensUsed / pairs.size).coerceAtLeast(1)
+
+                            val block = buildString {
+                                pairs.forEachIndexed { idx, pair ->
+                                    vaultDb.insertQa(
+                                        SavedQaItem(
+                                            agentId = agent.id,
+                                            agentName = shortName,
+                                            modelName = agent.selectedModel,
+                                            imageSource = srcLabel,
+                                            questionText = pair.question,
+                                            correctAnswer = pair.correctAnswer,
+                                            tokensUsed = perQuestionTokens
+                                        )
+                                    )
+                                    if (idx > 0) appendLine("\n──────────")
+                                    val prefix = if (pairs.size > 1) "${idx + 1}) " else ""
+                                    appendLine("❓ ${prefix}السؤال: ${pair.question}")
+                                    append("✅ الإجابة الصحيحة: ${pair.correctAnswer}")
+                                }
+                            }
+                            formattedBlocks.add(block)
+                        }
+                    },
+                    onFailure = { err ->
+                        formattedBlocks.add("⚠️ [${agent.name.substringBefore(" (")}]: ${err.message ?: "خطأ في الاتصال"}")
                     }
-                },
-                onFailure = { err ->
-                    formattedBlocks.add("⚠️ [${agent.name.substringBefore(" (")}]: ${err.message ?: "خطأ في الاتصال"}")
-                }
-            )
-        }
+                )
+            }
 
-        if (!anyQuestionDetected && formattedBlocks.none { it.startsWith("⚠️") }) {
-            AnswerHistoryRepository.setStatus("تم فحص الصورة ($senderName): لا تحتوي على سؤال.")
-            FloatingBubbleService.hide(context)
-            return
-        }
+            if (!anyQuestionDetected && formattedBlocks.none { it.startsWith("⚠️") }) {
+                AnswerHistoryRepository.setStatus("تم فحص الصورة ($senderName): لا تحتوي على سؤال.")
+                FloatingBubbleService.notifyLoadingFinishedWithoutAnswer(context)
+                return
+            }
 
-        val alertsHeader = proactiveAlerts.distinct().joinToString("\n")
-        val bodyBlocks = formattedBlocks.joinToString("\n━━━━━━━━━━━━━━\n")
-        val combinedDisplay = if (alertsHeader.isNotBlank()) {
-            "$alertsHeader\n━━━━━━━━━━━━━━\n$bodyBlocks"
-        } else {
-            bodyBlocks
-        }
+            val alertsHeader = proactiveAlerts.distinct().joinToString("\n")
+            val bodyBlocks = formattedBlocks.joinToString("\n━━━━━━━━━━━━━━\n")
+            val combinedDisplay = if (alertsHeader.isNotBlank()) {
+                "$alertsHeader\n━━━━━━━━━━━━━━\n$bodyBlocks"
+            } else {
+                bodyBlocks
+            }
 
-        AnswerHistoryRepository.setStatus("تم استخراج السؤال والإجابة الصحيحة وحفظهما بنجاح ✅")
+            AnswerHistoryRepository.setStatus("تم استخراج وحل جميع الأسئلة وحفظها بنجاح ✅")
 
-        val showHeadsUp = settings.displayMode == DisplayMode.HEADS_UP_NOTIFICATION ||
-            settings.displayMode == DisplayMode.BOTH ||
-            !Settings.canDrawOverlays(context)
+            val showHeadsUp = settings.displayMode == DisplayMode.HEADS_UP_NOTIFICATION ||
+                settings.displayMode == DisplayMode.BOTH ||
+                !Settings.canDrawOverlays(context)
 
-        val showBubble = (settings.displayMode == DisplayMode.FLOATING_BUBBLE ||
-            settings.displayMode == DisplayMode.BOTH) && Settings.canDrawOverlays(context)
+            val showBubble = (settings.displayMode == DisplayMode.FLOATING_BUBBLE ||
+                settings.displayMode == DisplayMode.BOTH) && Settings.canDrawOverlays(context)
 
-        if (showHeadsUp) {
-            AnswerNotificationHelper.showHeadsUpAnswer(
-                context = context,
-                sender = "$senderName ($agentNames)",
-                answer = combinedDisplay
-            )
-        }
+            if (showHeadsUp) {
+                AnswerNotificationHelper.showHeadsUpAnswer(
+                    context = context,
+                    sender = "$senderName ($agentNames)",
+                    answer = combinedDisplay
+                )
+            }
 
-        if (showBubble) {
-            FloatingBubbleService.showAnswer(
-                context = context,
-                sender = "$senderName ($agentNames)",
-                answer = combinedDisplay
-            )
+            if (showBubble) {
+                FloatingBubbleService.showAnswer(
+                    context = context,
+                    sender = "$senderName ($agentNames)",
+                    answer = combinedDisplay
+                )
+            }
+        } finally {
+            activeImageCount.decrementAndGet().coerceAtLeast(0)
         }
     }
 

@@ -13,34 +13,40 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
+import com.whatsai.assistant.data.AgentProtocol
 import com.whatsai.assistant.data.AnswerHistoryRepository
 import com.whatsai.assistant.data.AssistantPreferences
+import com.whatsai.assistant.data.AuthMode
 import com.whatsai.assistant.notification.AnswerNotificationHelper
 import com.whatsai.assistant.overlay.FloatingBubbleService
 import com.whatsai.assistant.pipeline.ImageQuestionPipeline
+import com.whatsai.assistant.websession.DirectSubscriptionWebEngine
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Collections
 
 /**
- * Universal Gallery / Camera / WhatsApp Foreground Monitor:
- * - Runs ONLY while the user turns ON the assistant.
- * - Watches `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` for ANY image newly added to the device
- *   AFTER the assistant was turned ON (`dateAdded >= serviceStartEpochSec` or `id > baselineMaxImageId`):
- *   * Camera photos (`DCIM/Camera`)
- *   * WhatsApp received or copied/saved images (`WhatsApp Images`)
- *   * Screenshots (`Screenshots`) or downloaded exam/question images (`Download`, `Pictures`)
- * - Automatically detects the source label (الكاميرا / واتساب / لقطة شاشة / المعرض), checks if it contains
- *   a question via the selected AI Agent(s), and delivers Question + Correct Answer immediately!
+ * Multi-Image Concurrent Gallery / Camera / WhatsApp Foreground Monitor (v2.8):
+ * - NEVER drops the 2nd, 3rd, or Nth image when multiple photos arrive at the exact same moment!
+ * - Uses a dedicated `processingScope` (SupervisorJob) completely decoupled from MediaStore scan debouncing,
+ *   so new `onChange()` events NEVER cancel an already-running image OCR/AI job.
+ * - Scans up to 15 newly added rows (`_ID > lastBaselineId` or `DATE_ADDED >= serviceStartEpochSec - 2`)
+ *   and dispatches every unseen photo concurrently in chronological order (Photo 1, Photo 2, Photo 3...).
  */
 class AssistantMonitorService : LifecycleService() {
 
+    private val processingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var mediaObserver: ContentObserver? = null
-    private var debounceJob: Job? = null
+    private var scanDebounceJob: Job? = null
     private var serviceStartEpochSec: Long = 0L
-    private var lastProcessedMediaId: Long = -1L
+    private var baselineMediaId: Long = -1L
+    private val dispatchedMediaIds: MutableSet<Long> = Collections.synchronizedSet(mutableSetOf())
 
     companion object {
         const val ACTION_START = "com.whatsai.assistant.action.START_MONITOR"
@@ -65,7 +71,7 @@ class AssistantMonitorService : LifecycleService() {
         super.onCreate()
         serviceStartEpochSec = System.currentTimeMillis() / 1000L
         lifecycleScope.launch(Dispatchers.IO) {
-            lastProcessedMediaId = queryCurrentMaxMediaId()
+            baselineMediaId = queryCurrentMaxMediaId()
         }
         registerUniversalGalleryObserver()
     }
@@ -87,16 +93,13 @@ class AssistantMonitorService : LifecycleService() {
             else -> {
                 val notification = AnswerNotificationHelper.buildMonitorForegroundNotification(this)
                 startForeground(AnswerNotificationHelper.MONITOR_NOTIFICATION_ID, notification)
-                AnswerHistoryRepository.setStatus("⚡ نشط بالخلفية: يراقب الصور ويجيب فوراً بدون مغادرة واتساب")
+                AnswerHistoryRepository.setStatus("⚡ نشط بالخلفية: يقرأ صورة أو عدة صور معاً في نفس اللحظة")
                 lifecycleScope.launch {
                     val snap = AssistantPreferences(applicationContext).getSnapshot()
                     val active = snap.activeImageAgents().firstOrNull()
-                    if (active != null && active.authMode == com.whatsai.assistant.data.AuthMode.WEB_SUBSCRIPTION) {
-                        val isGem = active.id == "builtin_gemini" || active.protocol == com.whatsai.assistant.data.AgentProtocol.GEMINI
-                        com.whatsai.assistant.websession.DirectSubscriptionWebEngine.prewarmSessionInBackground(
-                            applicationContext,
-                            isGem
-                        )
+                    if (active != null && active.authMode == AuthMode.WEB_SUBSCRIPTION) {
+                        val isGem = active.id == "builtin_gemini" || active.protocol == AgentProtocol.GEMINI
+                        DirectSubscriptionWebEngine.prewarmSessionInBackground(applicationContext, isGem)
                     }
                 }
             }
@@ -124,10 +127,11 @@ class AssistantMonitorService : LifecycleService() {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
-                debounceJob?.cancel()
-                debounceJob = lifecycleScope.launch {
-                    delay(200)
-                    inspectNewlyAddedGalleryImage(retryAttempt = 0)
+                // Only debounce the lightweight MediaStore query; NEVER cancel running AI jobs!
+                scanDebounceJob?.cancel()
+                scanDebounceJob = lifecycleScope.launch(Dispatchers.IO) {
+                    delay(180)
+                    scanAllNewlyAddedGalleryImages(retryAttempt = 0)
                 }
             }
         }
@@ -142,7 +146,13 @@ class AssistantMonitorService : LifecycleService() {
         }
     }
 
-    private suspend fun inspectNewlyAddedGalleryImage(retryAttempt: Int = 0): Unit = withContext(Dispatchers.IO) {
+    private data class PendingGalleryImage(
+        val id: Long,
+        val uri: Uri,
+        val sourceLabel: String
+    )
+
+    private suspend fun scanAllNewlyAddedGalleryImages(retryAttempt: Int = 0): Unit = withContext(Dispatchers.IO) {
         val settings = AssistantPreferences(applicationContext).getSnapshot()
         if (!settings.isEnabled) return@withContext
 
@@ -158,7 +168,8 @@ class AssistantMonitorService : LifecycleService() {
         }.toTypedArray()
 
         val sortOrder = "${MediaStore.Images.Media._ID} DESC"
-        var needsPendingRetry = false
+        val readyToDispatch = mutableListOf<PendingGalleryImage>()
+        var hasPendingUnflushedFiles = false
 
         runCatching {
             contentResolver.query(
@@ -168,64 +179,80 @@ class AssistantMonitorService : LifecycleService() {
                 null,
                 sortOrder
             )?.use { cursor ->
-                if (!cursor.moveToFirst()) return@use
+                var inspected = 0
+                while (cursor.moveToNext() && inspected < 15) {
+                    inspected++
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
+                    val dateAdded = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED))
 
-                val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
-                val name = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)).orEmpty()
-                val bucket = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)).orEmpty()
-                val dateAdded = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED))
+                    val isAddedAfterStart = (baselineMediaId >= 0 && id > baselineMediaId) ||
+                        (dateAdded >= serviceStartEpochSec - 2)
+                    if (!isAddedAfterStart) break
 
-                val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val isPending = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.IS_PENDING))
-                    if (isPending == 1) {
-                        needsPendingRetry = true
-                        return@use
+                    if (dispatchedMediaIds.contains(id)) continue
+
+                    val name = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)).orEmpty()
+                    val bucket = cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)).orEmpty()
+
+                    val relPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val isPending = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.IS_PENDING))
+                        if (isPending == 1) {
+                            hasPendingUnflushedFiles = true
+                            continue
+                        }
+                        cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)).orEmpty()
+                    } else ""
+
+                    val isWhatsApp = bucket.contains("WhatsApp", true) ||
+                        relPath.contains("WhatsApp", true) ||
+                        relPath.contains("com.whatsapp", true)
+
+                    if (!settings.monitorAllGalleryImages && !isWhatsApp) continue
+
+                    val isWhatsAppSent = isWhatsApp && (relPath.contains("/Sent", true) || bucket.equals("Sent", true))
+                    if (isWhatsAppSent) {
+                        dispatchedMediaIds.add(id)
+                        continue
                     }
-                    cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)).orEmpty()
-                } else ""
 
-                // Strictly only process images added AFTER the assistant was turned ON!
-                val isAddedAfterStart = (lastProcessedMediaId >= 0 && id > lastProcessedMediaId) ||
-                    (dateAdded >= serviceStartEpochSec - 2)
-                if (!isAddedAfterStart) return@use
-
-                val isWhatsApp = bucket.contains("WhatsApp", true) ||
-                    relPath.contains("WhatsApp", true) ||
-                    relPath.contains("com.whatsapp", true)
-
-                if (!settings.monitorAllGalleryImages && !isWhatsApp) {
-                    return@use
+                    val contentUri = Uri.withAppendedPath(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        id.toString()
+                    )
+                    readyToDispatch.add(
+                        PendingGalleryImage(
+                            id = id,
+                            uri = contentUri,
+                            sourceLabel = classifyImageSource(bucket, relPath, name)
+                        )
+                    )
                 }
-
-                // Skip WhatsApp outgoing /Sent folder unless user explicitly copied it to gallery
-                val isWhatsAppSent = isWhatsApp && (relPath.contains("/Sent", true) || bucket.equals("Sent", true))
-                if (isWhatsAppSent) return@use
-
-                val sourceLabel = classifyImageSource(bucket, relPath, name)
-                val contentUri = Uri.withAppendedPath(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    id.toString()
-                )
-
-                val decoded = decodeBitmap(contentUri)
-                if (decoded == null) {
-                    needsPendingRetry = true
-                    return@use
-                }
-
-                lastProcessedMediaId = maxOf(lastProcessedMediaId, id)
-                ImageQuestionPipeline.processIncomingWhatsAppImage(
-                    context = applicationContext,
-                    bitmap = decoded,
-                    senderName = sourceLabel,
-                    sourceKey = "mediastore_$id"
-                )
             }
         }
 
-        if (needsPendingRetry && retryAttempt < 5) {
-            delay(300)
-            inspectNewlyAddedGalleryImage(retryAttempt + 1)
+        // Dispatch in chronological order (oldest first: Photo 1, Photo 2, Photo 3...) concurrently!
+        val ordered = readyToDispatch.sortedBy { it.id }
+        for (item in ordered) {
+            val bitmap = decodeBitmap(item.uri)
+            if (bitmap == null) {
+                hasPendingUnflushedFiles = true
+                continue
+            }
+            if (dispatchedMediaIds.add(item.id)) {
+                processingScope.launch {
+                    ImageQuestionPipeline.processIncomingWhatsAppImage(
+                        context = applicationContext,
+                        bitmap = bitmap,
+                        senderName = item.sourceLabel,
+                        sourceKey = "mediastore_${item.id}"
+                    )
+                }
+            }
+        }
+
+        if (hasPendingUnflushedFiles && retryAttempt < 6) {
+            delay(320)
+            scanAllNewlyAddedGalleryImages(retryAttempt + 1)
         }
     }
 
@@ -258,6 +285,7 @@ class AssistantMonitorService : LifecycleService() {
             runCatching { contentResolver.unregisterContentObserver(it) }
         }
         mediaObserver = null
+        processingScope.cancel()
         super.onDestroy()
     }
 }

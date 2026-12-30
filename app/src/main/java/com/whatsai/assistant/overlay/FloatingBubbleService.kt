@@ -23,12 +23,17 @@ import android.widget.Toast
 import kotlin.math.abs
 
 /**
- * Draggable Floating Bubble Overlay (فقاعة عائمة ذكية فوق واتساب):
- * - Appears right on top of WhatsApp as soon as an image question is detected.
- * - Can be dragged anywhere on the screen, collapsed into a compact emerald AI badge,
- *   expanded to read the full AI answer, copied with 1 tap, or dismissed immediately.
+ * Multi-Answer Draggable Floating Bubble Overlay (v2.8):
+ * - Handles multiple simultaneous incoming photos cleanly!
+ * - Tracks `inFlightCount` so while Photo 2 & 3 are being solved, Photo 1's answer stays visible!
+ * - Keeps a navigable stack of answers (`1/3`, `2/3`, `3/3`) with ◀ / ▶ switching and 1-tap Copy.
  */
 class FloatingBubbleService : Service() {
+
+    private data class BubbleAnswerItem(
+        val sender: String,
+        val answer: String
+    )
 
     private var windowManager: WindowManager? = null
     private var rootContainer: LinearLayout? = null
@@ -36,11 +41,17 @@ class FloatingBubbleService : Service() {
     private var expandedCardView: LinearLayout? = null
     private var titleTextView: TextView? = null
     private var answerBodyView: TextView? = null
-    private var latestAnswer: String = ""
+    private var prevBtnView: TextView? = null
+    private var nextBtnView: TextView? = null
+
+    private val answerStack = mutableListOf<BubbleAnswerItem>()
+    private var currentIndex: Int = -1
+    private var inFlightCount: Int = 0
     private var isCardExpanded: Boolean = true
 
     companion object {
         private const val ACTION_LOADING = "com.whatsai.assistant.overlay.LOADING"
+        private const val ACTION_LOADING_DONE_EMPTY = "com.whatsai.assistant.overlay.LOADING_DONE_EMPTY"
         private const val ACTION_SHOW_ANSWER = "com.whatsai.assistant.overlay.SHOW_ANSWER"
         private const val ACTION_HIDE = "com.whatsai.assistant.overlay.HIDE"
 
@@ -53,6 +64,15 @@ class FloatingBubbleService : Service() {
                 Intent(context, FloatingBubbleService::class.java).apply {
                     action = ACTION_LOADING
                     putExtra(EXTRA_SENDER, sender)
+                }
+            )
+        }
+
+        fun notifyLoadingFinishedWithoutAnswer(context: Context) {
+            if (!Settings.canDrawOverlays(context)) return
+            context.startService(
+                Intent(context, FloatingBubbleService::class.java).apply {
+                    action = ACTION_LOADING_DONE_EMPTY
                 }
             )
         }
@@ -87,6 +107,9 @@ class FloatingBubbleService : Service() {
 
         when (intent?.action) {
             ACTION_HIDE -> {
+                answerStack.clear()
+                currentIndex = -1
+                inFlightCount = 0
                 removeOverlay()
                 stopSelf()
                 return START_NOT_STICKY
@@ -94,26 +117,68 @@ class FloatingBubbleService : Service() {
 
             ACTION_LOADING -> {
                 ensureOverlayAttached()
+                inFlightCount++
                 val sender = intent.getStringExtra(EXTRA_SENDER) ?: "واتساب"
-                latestAnswer = ""
-                titleTextView?.text = "⏳ جاري تحليل صورة ($sender)..."
-                answerBodyView?.text = "يتم استخراج النص واستنتاج الإجابة بالذكاء الاصطناعي..."
-                setExpanded(false)
-                bubbleBadgeView?.text = "⏳ AI"
+                if (answerStack.isEmpty()) {
+                    titleTextView?.text = "⏳ جاري تحليل ($inFlightCount) صورة ($sender)..."
+                    answerBodyView?.text = "يتم استخراج النص وقراءة جميع الأسئلة بالذكاء الاصطناعي..."
+                    setExpanded(false)
+                }
+                refreshBadgeAndNav()
+            }
+
+            ACTION_LOADING_DONE_EMPTY -> {
+                inFlightCount = (inFlightCount - 1).coerceAtLeast(0)
+                if (answerStack.isEmpty() && inFlightCount == 0) {
+                    removeOverlay()
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                refreshBadgeAndNav()
             }
 
             ACTION_SHOW_ANSWER -> {
                 ensureOverlayAttached()
+                inFlightCount = (inFlightCount - 1).coerceAtLeast(0)
                 val sender = intent.getStringExtra(EXTRA_SENDER) ?: "واتساب"
                 val answer = intent.getStringExtra(EXTRA_ANSWER).orEmpty()
-                latestAnswer = answer
-                titleTextView?.text = "💡 إجابة الذكاء الاصطناعي ($sender)"
-                answerBodyView?.text = answer
-                bubbleBadgeView?.text = "💡 AI"
+
+                answerStack.add(BubbleAnswerItem(sender = sender, answer = answer))
+                if (answerStack.size > 15) {
+                    answerStack.removeAt(0)
+                }
+                currentIndex = answerStack.lastIndex
+                renderCurrentAnswer()
                 setExpanded(true)
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun renderCurrentAnswer() {
+        val item = answerStack.getOrNull(currentIndex) ?: return
+        val total = answerStack.size
+        val indexBadge = if (total > 1) " (${currentIndex + 1}/$total)" else ""
+        val loadingSuffix = if (inFlightCount > 0) " • ⏳ +$inFlightCount" else ""
+        titleTextView?.text = "💡 إجابة$indexBadge • ${item.sender}$loadingSuffix"
+        answerBodyView?.text = item.answer
+        answerBodyView?.scrollTo(0, 0)
+        refreshBadgeAndNav()
+    }
+
+    private fun refreshBadgeAndNav() {
+        val total = answerStack.size
+        bubbleBadgeView?.text = when {
+            inFlightCount > 0 && total > 0 -> "💡 $total • ⏳ $inFlightCount"
+            inFlightCount > 1 -> "⏳ $inFlightCount صور"
+            inFlightCount == 1 -> "⏳ AI"
+            total > 1 -> "💡 $total إجابات"
+            else -> "💡 AI"
+        }
+
+        val showNav = total > 1
+        prevBtnView?.visibility = if (showNav) View.VISIBLE else View.GONE
+        nextBtnView?.visibility = if (showNav) View.VISIBLE else View.GONE
     }
 
     private fun ensureOverlayAttached() {
@@ -147,7 +212,7 @@ class FloatingBubbleService : Service() {
             gravity = Gravity.END
         }
 
-        // 1. Sculpted Periwinkle-Indigo Pill Floating Badge (matching the new UI palette!)
+        // 1. Sculpted Periwinkle-Indigo Pill Floating Badge
         val badge = TextView(this).apply {
             text = "✨ WhatsAI"
             setTextColor(Color.WHITE)
@@ -165,7 +230,7 @@ class FloatingBubbleService : Service() {
             elevation = dp(14).toFloat()
         }
 
-        // 2. Glowing Midnight Indigo Answer Card right over WhatsApp (matching MyDocs glowing card!)
+        // 2. Glowing Midnight Indigo Answer Card right over WhatsApp
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(16), dp(18), dp(16))
@@ -178,7 +243,7 @@ class FloatingBubbleService : Service() {
                 setStroke(dp(2), Color.parseColor("#6B78FF"))
             }
             elevation = dp(16).toFloat()
-            layoutParams = LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(325), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
             }
         }
@@ -186,7 +251,7 @@ class FloatingBubbleService : Service() {
         val title = TextView(this).apply {
             text = "✨ الإجابة الذكية الفورية"
             setTextColor(Color.parseColor("#838FFF"))
-            textSize = 14.5f
+            textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
         }
 
@@ -194,7 +259,7 @@ class FloatingBubbleService : Service() {
             setTextColor(Color.parseColor("#F6F8FF"))
             textSize = 14f
             setLineSpacing(dp(3).toFloat(), 1.08f)
-            maxLines = 12
+            maxLines = 14
             movementMethod = ScrollingMovementMethod()
             setPadding(0, dp(10), 0, dp(14))
         }
@@ -204,11 +269,26 @@ class FloatingBubbleService : Service() {
             gravity = Gravity.END
         }
 
-        val copyBtn = createActionChip("📋 نسخ الحل", "#5D6BFF", "#FFFFFF") {
-            if (latestAnswer.isNotBlank()) {
+        val prevBtn = createActionChip("◀", "#283063", "#E5E9F8") {
+            if (answerStack.isNotEmpty() && currentIndex > 0) {
+                currentIndex--
+                renderCurrentAnswer()
+            }
+        }.apply { visibility = View.GONE }
+
+        val nextBtn = createActionChip("▶", "#283063", "#E5E9F8") {
+            if (answerStack.isNotEmpty() && currentIndex < answerStack.lastIndex) {
+                currentIndex++
+                renderCurrentAnswer()
+            }
+        }.apply { visibility = View.GONE }
+
+        val copyBtn = createActionChip("📋 نسخ", "#5D6BFF", "#FFFFFF") {
+            val currentText = answerStack.getOrNull(currentIndex)?.answer.orEmpty()
+            if (currentText.isNotBlank()) {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("WhatsAI Answer", latestAnswer))
-                Toast.makeText(this, "تم نسخ الحل للصقه في واتساب", Toast.LENGTH_SHORT).show()
+                clipboard.setPrimaryClip(ClipData.newPlainText("WhatsAI Answer", currentText))
+                Toast.makeText(this, "تم نسخ الإجابة للصقها في واتساب", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -216,13 +296,18 @@ class FloatingBubbleService : Service() {
             setExpanded(false)
         }
 
-        val closeBtn = createActionChip("✕ إغلاق", "#3B1D36", "#FDA4AF") {
+        val closeBtn = createActionChip("✕", "#3B1D36", "#FDA4AF") {
+            answerStack.clear()
+            currentIndex = -1
+            inFlightCount = 0
             removeOverlay()
             stopSelf()
         }
 
         actionsRow.addView(closeBtn)
         actionsRow.addView(minimizeBtn)
+        actionsRow.addView(prevBtn)
+        actionsRow.addView(nextBtn)
         actionsRow.addView(copyBtn)
 
         card.addView(title)
@@ -241,6 +326,8 @@ class FloatingBubbleService : Service() {
         expandedCardView = card
         titleTextView = title
         answerBodyView = body
+        prevBtnView = prevBtn
+        nextBtnView = nextBtn
     }
 
     private fun createActionChip(
@@ -254,7 +341,7 @@ class FloatingBubbleService : Service() {
             setTextColor(Color.parseColor(textHex))
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(14).toFloat()
@@ -264,7 +351,7 @@ class FloatingBubbleService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginStart = dp(6)
+                marginStart = dp(5)
             }
             setOnClickListener { onClick() }
         }
@@ -318,21 +405,23 @@ class FloatingBubbleService : Service() {
     }
 
     private fun removeOverlay() {
-        rootContainer?.let { view ->
-            runCatching { windowManager?.removeView(view) }
+        rootContainer?.let {
+            runCatching { windowManager?.removeView(it) }
         }
         rootContainer = null
         bubbleBadgeView = null
         expandedCardView = null
         titleTextView = null
         answerBodyView = null
+        prevBtnView = null
+        nextBtnView = null
     }
-
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
         removeOverlay()
         super.onDestroy()
     }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 }
