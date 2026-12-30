@@ -4,9 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.database.ContentObserver
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -29,24 +32,28 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Collections
 
 /**
- * Multi-Image Concurrent Gallery / Camera / WhatsApp Foreground Monitor (v2.8):
- * - NEVER drops the 2nd, 3rd, or Nth image when multiple photos arrive at the exact same moment!
- * - Uses a dedicated `processingScope` (SupervisorJob) completely decoupled from MediaStore scan debouncing,
- *   so new `onChange()` events NEVER cancel an already-running image OCR/AI job.
- * - Scans up to 15 newly added rows (`_ID > lastBaselineId` or `DATE_ADDED >= serviceStartEpochSec - 2`)
- *   and dispatches every unseen photo concurrently in chronological order (Photo 1, Photo 2, Photo 3...).
+ * Multi-Image & Instant Screenshot Concurrent Foreground Monitor (v2.9):
+ * - Detects and solves:
+ *   1. Screenshots (`Pictures/Screenshots`, `DCIM/Screenshots`, `Screenshots`, Samsung/Xiaomi/Pixel/Huawei OEM paths)
+ *      via BOTH `MediaStore` ContentObserver AND direct `FileObserver` (`CLOSE_WRITE | MOVED_TO`)!
+ *   2. Multiple simultaneous incoming WhatsApp / Camera / Gallery photos in the exact same second without dropping any!
+ * - Uses extended pending-flush retry (10 attempts x 300ms) so screenshots held in `IS_PENDING = 1`
+ *   during Android's screenshot preview animation are ALWAYS captured and solved!
  */
 class AssistantMonitorService : LifecycleService() {
 
     private val processingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var mediaObserver: ContentObserver? = null
+    private val screenshotFileObservers = mutableListOf<FileObserver>()
     private var scanDebounceJob: Job? = null
     private var serviceStartEpochSec: Long = 0L
     private var baselineMediaId: Long = -1L
     private val dispatchedMediaIds: MutableSet<Long> = Collections.synchronizedSet(mutableSetOf())
+    private val dispatchedFilePaths: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     companion object {
         const val ACTION_START = "com.whatsai.assistant.action.START_MONITOR"
@@ -74,6 +81,7 @@ class AssistantMonitorService : LifecycleService() {
             baselineMediaId = queryCurrentMaxMediaId()
         }
         registerUniversalGalleryObserver()
+        registerDirectScreenshotFolderObservers()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -93,7 +101,7 @@ class AssistantMonitorService : LifecycleService() {
             else -> {
                 val notification = AnswerNotificationHelper.buildMonitorForegroundNotification(this)
                 startForeground(AnswerNotificationHelper.MONITOR_NOTIFICATION_ID, notification)
-                AnswerHistoryRepository.setStatus("⚡ نشط بالخلفية: يقرأ صورة أو عدة صور معاً في نفس اللحظة")
+                AnswerHistoryRepository.setStatus("⚡ نشط بالخلفية: يحل لقطات الشاشة وصور واتساب والمعرض فوراً")
                 lifecycleScope.launch {
                     val snap = AssistantPreferences(applicationContext).getSnapshot()
                     val active = snap.activeImageAgents().firstOrNull()
@@ -127,7 +135,6 @@ class AssistantMonitorService : LifecycleService() {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
-                // Only debounce the lightweight MediaStore query; NEVER cancel running AI jobs!
                 scanDebounceJob?.cancel()
                 scanDebounceJob = lifecycleScope.launch(Dispatchers.IO) {
                     delay(180)
@@ -143,6 +150,86 @@ class AssistantMonitorService : LifecycleService() {
                 observer
             )
             mediaObserver = observer
+        }
+    }
+
+    /**
+     * Direct `FileObserver` on OEM Screenshot folders (`Pictures/Screenshots`, `DCIM/Screenshots`, `Screenshots`)
+     * for instant zero-miss screenshot detection alongside `MediaStore`!
+     */
+    private fun registerDirectScreenshotFolderObservers() {
+        if (screenshotFileObservers.isNotEmpty()) return
+
+        val candidateDirs = listOf(
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Screenshots"),
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "Screenshots"),
+            File(Environment.getExternalStorageDirectory(), "Screenshots")
+        ).distinctBy { it.absolutePath }
+
+        val eventMask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO
+
+        for (dir in candidateDirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            runCatching {
+                val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    object : FileObserver(dir, eventMask) {
+                        override fun onEvent(event: Int, path: String?) {
+                            handleScreenshotFileEvent(dir, path)
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    object : FileObserver(dir.absolutePath, eventMask) {
+                        override fun onEvent(event: Int, path: String?) {
+                            handleScreenshotFileEvent(dir, path)
+                        }
+                    }
+                }
+                observer.startWatching()
+                screenshotFileObservers.add(observer)
+            }
+        }
+    }
+
+    private fun handleScreenshotFileEvent(dir: File, fileName: String?) {
+        if (fileName.isNullOrBlank()) return
+        if (fileName.startsWith(".") || fileName.contains(".pending", ignoreCase = true)) return
+        val lower = fileName.lowercase()
+        val isImage = lower.endsWith(".png") || lower.endsWith(".jpg") ||
+            lower.endsWith(".jpeg") || lower.endsWith(".webp")
+        if (!isImage) return
+
+        val file = File(dir, fileName)
+        val absPath = file.absolutePath
+        if (!dispatchedFilePaths.add(absPath)) return
+
+        processingScope.launch {
+            val settings = AssistantPreferences(applicationContext).getSnapshot()
+            if (!settings.isEnabled || !settings.monitorScreenshots) {
+                dispatchedFilePaths.remove(absPath)
+                return@launch
+            }
+
+            // Wait briefly for OS to finish flushing PNG bytes
+            var bitmap: Bitmap? = null
+            for (attempt in 0..5) {
+                if (file.exists() && file.length() > 1024L) {
+                    bitmap = runCatching { BitmapFactory.decodeFile(absPath) }.getOrNull()
+                    if (bitmap != null) break
+                }
+                delay(220)
+            }
+
+            if (bitmap != null) {
+                ImageQuestionPipeline.processIncomingWhatsAppImage(
+                    context = applicationContext,
+                    bitmap = bitmap,
+                    senderName = "لقطة شاشة",
+                    sourceKey = "file_screenshot_$absPath"
+                )
+            } else {
+                dispatchedFilePaths.remove(absPath)
+            }
         }
     }
 
@@ -186,7 +273,7 @@ class AssistantMonitorService : LifecycleService() {
                     val dateAdded = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED))
 
                     val isAddedAfterStart = (baselineMediaId >= 0 && id > baselineMediaId) ||
-                        (dateAdded >= serviceStartEpochSec - 2)
+                        (dateAdded >= serviceStartEpochSec - 3)
                     if (!isAddedAfterStart) break
 
                     if (dispatchedMediaIds.contains(id)) continue
@@ -203,11 +290,18 @@ class AssistantMonitorService : LifecycleService() {
                         cursor.getString(cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)).orEmpty()
                     } else ""
 
+                    val isScreenshot = isScreenshotEntry(bucket, relPath, name)
                     val isWhatsApp = bucket.contains("WhatsApp", true) ||
                         relPath.contains("WhatsApp", true) ||
                         relPath.contains("com.whatsapp", true)
 
-                    if (!settings.monitorAllGalleryImages && !isWhatsApp) continue
+                    // Allow screenshots whenever `monitorScreenshots` is ON — even if user chose "WhatsApp Only"!
+                    val shouldHandle = when {
+                        isScreenshot -> settings.monitorScreenshots
+                        isWhatsApp -> true
+                        else -> settings.monitorAllGalleryImages
+                    }
+                    if (!shouldHandle) continue
 
                     val isWhatsAppSent = isWhatsApp && (relPath.contains("/Sent", true) || bucket.equals("Sent", true))
                     if (isWhatsAppSent) {
@@ -223,14 +317,13 @@ class AssistantMonitorService : LifecycleService() {
                         PendingGalleryImage(
                             id = id,
                             uri = contentUri,
-                            sourceLabel = classifyImageSource(bucket, relPath, name)
+                            sourceLabel = classifyImageSource(bucket, relPath, name, isScreenshot)
                         )
                     )
                 }
             }
         }
 
-        // Dispatch in chronological order (oldest first: Photo 1, Photo 2, Photo 3...) concurrently!
         val ordered = readyToDispatch.sortedBy { it.id }
         for (item in ordered) {
             val bitmap = decodeBitmap(item.uri)
@@ -250,18 +343,33 @@ class AssistantMonitorService : LifecycleService() {
             }
         }
 
-        if (hasPendingUnflushedFiles && retryAttempt < 6) {
-            delay(320)
+        // Extended retry window (up to 3s) for screenshots held in IS_PENDING=1 during OS animation
+        if (hasPendingUnflushedFiles && retryAttempt < 10) {
+            delay(300)
             scanAllNewlyAddedGalleryImages(retryAttempt + 1)
         }
     }
 
-    private fun classifyImageSource(bucket: String, relPath: String, name: String): String {
+    private fun isScreenshotEntry(bucket: String, relPath: String, name: String): Boolean {
+        val combined = "$bucket $relPath $name"
+        return combined.contains("screenshot", ignoreCase = true) ||
+            combined.contains("screen_shot", ignoreCase = true) ||
+            combined.contains("screencapture", ignoreCase = true) ||
+            combined.contains("لقطة", ignoreCase = true) ||
+            combined.contains("لقطات", ignoreCase = true)
+    }
+
+    private fun classifyImageSource(
+        bucket: String,
+        relPath: String,
+        name: String,
+        isScreenshot: Boolean
+    ): String {
+        if (isScreenshot) return "لقطة شاشة"
         val combined = "$bucket $relPath $name"
         return when {
             combined.contains("WhatsApp", ignoreCase = true) -> "صورة واتساب"
             combined.contains("Camera", ignoreCase = true) || combined.contains("DCIM", ignoreCase = true) -> "كاميرا الهاتف"
-            combined.contains("Screenshot", ignoreCase = true) -> "لقطة شاشة"
             else -> "معرض الصور (${bucket.ifBlank { "جديد" }})"
         }
     }
@@ -285,6 +393,8 @@ class AssistantMonitorService : LifecycleService() {
             runCatching { contentResolver.unregisterContentObserver(it) }
         }
         mediaObserver = null
+        screenshotFileObservers.forEach { runCatching { it.stopWatching() } }
+        screenshotFileObservers.clear()
         processingScope.cancel()
         super.onDestroy()
     }

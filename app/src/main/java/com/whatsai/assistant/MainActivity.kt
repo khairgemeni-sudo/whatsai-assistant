@@ -415,7 +415,12 @@ private fun ControlHomeTab(
                 DisplayMode.HEADS_UP_NOTIFICATION -> ".إشعار منسدل"
                 DisplayMode.BOTH -> ".فقاعة + إشعار"
             }
-            val scopeLabel = if (settings.monitorAllGalleryImages) ".كاميرا + واتس" else ".واتساب فقط"
+            val scopeLabel = when {
+                settings.monitorAllGalleryImages && settings.monitorScreenshots -> ".كل الصور + اللقطات"
+                settings.monitorScreenshots -> ".واتساب + اللقطات"
+                settings.monitorAllGalleryImages -> ".كاميرا + واتساب"
+                else -> ".واتساب فقط"
+            }
             val allPermsGranted = hasNotificationListener && hasOverlayPermission && hasMediaAndPostNotif
 
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -666,6 +671,49 @@ private fun ControlHomeTab(
                             trackColor = LavenderSurface
                         )
                     }
+                }
+            }
+
+            // ---------------------------------------------------------------------
+            // DEDICATED SCREENSHOTS AUTO-SOLVE TOGGLE CARD
+            // ---------------------------------------------------------------------
+            NeumorphicSoftCard(isSelected = settings.monitorScreenshots, cornerRadius = 22.dp) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "📸 حل لقطات الشاشة تلقائياً (Screenshots)",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 14.5.sp,
+                            color = InkPrimary
+                        )
+                        Text(
+                            text = "بمجرد أخذ لقطة شاشة لأي سؤال من أي تطبيق أو موقع أو اختبار، يقرأها المساعد فوراً ويعرض الحل فوق الشاشة!",
+                            fontSize = 11.5.sp,
+                            color = InkSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.monitorScreenshots,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                prefs.setMonitorScreenshots(enabled)
+                                Toast.makeText(
+                                    context,
+                                    if (enabled) "✅ تم تفعيل حل لقطات الشاشة تلقائياً" else "تم إيقاف حل لقطات الشاشة",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = PeriwinkleGlow
+                        )
+                    )
                 }
             }
 

@@ -18,6 +18,7 @@ data class AssistantSettings(
     val imageSendStrategy: ImageSendStrategy = ImageSendStrategy.AUTO_SMART,
     val conversationThreadMode: ConversationThreadMode = ConversationThreadMode.SAME_CONVERSATION,
     val monitorAllGalleryImages: Boolean = true,
+    val monitorScreenshots: Boolean = true,
     val systemPrompt: String = "أنت خبير سريع لحل الأسئلة. استخرج السؤال باختصار وأعطِ الإجابة الصحيحة المباشرة فوراً.",
     val agents: List<AiAgentProfile> = AiAgentProfile.defaultBuiltInAgents(),
     val activeChatAgentId: String = "builtin_gemini"
@@ -50,6 +51,7 @@ class AssistantPreferences(private val context: Context) {
         private val KEY_IMAGE_STRATEGY = stringPreferencesKey("image_send_strategy")
         private val KEY_THREAD_MODE = stringPreferencesKey("conversation_thread_mode")
         private val KEY_MONITOR_ALL = booleanPreferencesKey("monitor_all_gallery_images")
+        private val KEY_MONITOR_SCREENSHOTS = booleanPreferencesKey("monitor_screenshots")
         private val KEY_SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
         private val KEY_AGENTS_JSON = stringPreferencesKey("agents_json_v2")
         private val KEY_CHAT_AGENT_ID = stringPreferencesKey("active_chat_agent_id")
@@ -91,6 +93,7 @@ class AssistantPreferences(private val context: Context) {
             conversationThreadMode = runCatching { ConversationThreadMode.valueOf(threadStr) }
                 .getOrDefault(ConversationThreadMode.SAME_CONVERSATION),
             monitorAllGalleryImages = prefs[KEY_MONITOR_ALL] ?: true,
+            monitorScreenshots = prefs[KEY_MONITOR_SCREENSHOTS] ?: true,
             systemPrompt = prefs[KEY_SYSTEM_PROMPT]
                 ?: "أنت خبير سريع لحل الأسئلة. استخرج السؤال باختصار وأعطِ الإجابة الصحيحة المباشرة فوراً.",
             agents = exclusiveAgents,
@@ -118,6 +121,10 @@ class AssistantPreferences(private val context: Context) {
 
     suspend fun setMonitorAllGalleryImages(monitorAll: Boolean) {
         context.dataStore.edit { it[KEY_MONITOR_ALL] = monitorAll }
+    }
+
+    suspend fun setMonitorScreenshots(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_MONITOR_SCREENSHOTS] = enabled }
     }
 
     suspend fun setSystemPrompt(prompt: String) {
